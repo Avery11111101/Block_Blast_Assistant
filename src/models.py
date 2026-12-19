@@ -57,7 +57,7 @@ class ColorCalibration:
     tray_bg_lab: tuple[float, float, float] = (38.0, 135.0, 100.0)
     board_delta_threshold: float = 22.0
     tray_delta_threshold: float = 24.0
-    tray_cell_scale: float = 0.52  # 下方預覽方塊單格相對於棋盤單格的縮放比例
+    tray_cell_scale: float = 0.48  # 下方預覽方塊單格相對於棋盤單格的縮放比例
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -75,7 +75,7 @@ class ColorCalibration:
             tray_bg_lab=tuple(float(x) for x in data["tray_bg_lab"]),  # type: ignore[arg-type]
             board_delta_threshold=float(data.get("board_delta_threshold", 22.0)),
             tray_delta_threshold=float(data.get("tray_delta_threshold", 24.0)),
-            tray_cell_scale=float(data.get("tray_cell_scale", 0.52)),
+            tray_cell_scale=float(data.get("tray_cell_scale", 0.48)),
         )
 
 
@@ -88,11 +88,13 @@ class CalibrationProfile:
     colors: ColorCalibration = field(default_factory=ColorCalibration)
     window_title: str | None = None
     relative_to_window: bool = False
+    detect_hz: float = 5.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "window_title": self.window_title,
             "relative_to_window": self.relative_to_window,
+            "detect_hz": float(self.detect_hz),
             "board_region": self.board_region.to_dict(),
             "tray_region": self.tray_region.to_dict(),
             "colors": self.colors.to_dict(),
@@ -100,9 +102,12 @@ class CalibrationProfile:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CalibrationProfile:
+        raw_hz = float(data.get("detect_hz", 5.0))
+        clamped_hz = max(0.5, min(10.0, raw_hz))
         return cls(
             window_title=data.get("window_title"),
             relative_to_window=bool(data.get("relative_to_window", False)),
+            detect_hz=clamped_hz,
             board_region=Region.from_dict(data["board_region"]),
             tray_region=Region.from_dict(data["tray_region"]),
             colors=ColorCalibration.from_dict(data.get("colors", {})),

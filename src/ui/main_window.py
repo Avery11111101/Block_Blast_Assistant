@@ -61,11 +61,15 @@ class AssistantMainWindow:
         self._view_mode = 0
 
         # 執行緒與控制旗標
+        self._detect_hz: float = self._profile.detect_hz if self._profile is not None else 5.0
         self._auto_enabled = tk.BooleanVar(value=False)
         self._topmost_var = tk.BooleanVar(value=True)
         self._window_var = tk.StringVar(value="（全螢幕固定座標）")
+        self._freq_var = tk.DoubleVar(value=self._detect_hz)
+        self._freq_save_after_id: str | None = None
         self._stop_event = threading.Event()
         self._busy_lock = threading.Lock()
+        self._apply_stability_tuning()
 
         self._build_ui()
         self._apply_topmost()
@@ -143,6 +147,44 @@ class AssistantMainWindow:
             command=self._on_auto_toggled,
         ).pack(side=tk.RIGHT)
 
+        row3 = tk.Frame(top_bar, bg=BG_PANEL)
+        row3.pack(fill=tk.X, pady=(6, 0))
+
+        tk.Label(
+            row3, text="辨識頻率：", bg=BG_PANEL, fg=TEXT_MUTED,
+            font=("Microsoft JhengHei UI", 9),
+        ).pack(side=tk.LEFT)
+
+        self._freq_scale = tk.Scale(
+            row3,
+            from_=0.5,
+            to=10.0,
+            resolution=0.5,
+            orient=tk.HORIZONTAL,
+            variable=self._freq_var,
+            showvalue=False,
+            bg=BG_PANEL,
+            fg=TEXT_PRIMARY,
+            troughcolor="#0f172a",
+            activebackground="#38bdf8",
+            highlightthickness=0,
+            bd=0,
+            length=155,
+            command=self._on_freq_changed,
+        )
+        self._freq_scale.pack(side=tk.LEFT, padx=(4, 8), fill=tk.X, expand=True)
+
+        self._freq_label = tk.Label(
+            row3,
+            text=self._format_freq_text(self._detect_hz),
+            bg=BG_PANEL,
+            fg="#38bdf8",
+            width=15,
+            anchor="e",
+            font=("Microsoft JhengHei UI", 9, "bold"),
+        )
+        self._freq_label.pack(side=tk.RIGHT)
+
         # 2. 求解摘要與檢視模式切換
         summary_bar = tk.Frame(self.root, bg=BG_ROOT, padx=10, pady=4)
         summary_bar.pack(fill=tk.X)
@@ -195,6 +237,35 @@ class AssistantMainWindow:
 
     def _apply_topmost(self) -> None:
         self.root.attributes("-topmost", bool(self._topmost_var.get()))
+
+    @staticmethod
+    def _format_freq_text(hz: float) -> str:
+        interval = 1.0 / max(0.5, hz)
+        return f"{hz:.1f} Hz ({interval:.2f}s)"
+
+    def _apply_stability_tuning(self) -> None:
+        """依據辨識頻率同步調整畫面靜止判定時間，使高頻更即時、低頻更省資源。"""
+        interval = 1.0 / max(0.5, self._detect_hz)
+        self._stability.stable_seconds = max(0.15, min(0.40, interval * 1.8))
+
+    def _on_freq_changed(self, value: str) -> None:
+        try:
+            hz = max(0.5, min(10.0, float(value)))
+        except ValueError:
+            return
+        self._detect_hz = hz
+        self._apply_stability_tuning()
+        self._freq_label.configure(text=self._format_freq_text(hz))
+        if self._profile is not None:
+            self._profile.detect_hz = hz
+            if self._freq_save_after_id is not None:
+                self.root.after_cancel(self._freq_save_after_id)
+            self._freq_save_after_id = self.root.after(400, self._save_profile_if_ready)
+
+    def _save_profile_if_ready(self) -> None:
+        self._freq_save_after_id = None
+        if self._profile is not None:
+            save_profile(self._profile)
 
     def _set_status(self, text: str) -> None:
         self._status_var.set(text)
@@ -279,6 +350,7 @@ class AssistantMainWindow:
             profile = CalibrationProfile(
                 window_title=win_info.title,
                 relative_to_window=True,
+                detect_hz=self._detect_hz,
                 board_region=abs_board.offset(-win_info.region.left, -win_info.region.top),
                 tray_region=abs_tray.offset(-win_info.region.left, -win_info.region.top),
                 colors=colors,
@@ -287,6 +359,7 @@ class AssistantMainWindow:
             profile = CalibrationProfile(
                 window_title=None,
                 relative_to_window=False,
+                detect_hz=self._detect_hz,
                 board_region=abs_board,
                 tray_region=abs_tray,
                 colors=colors,
@@ -337,7 +410,7 @@ class AssistantMainWindow:
     def _auto_monitor_loop(self) -> None:
         while not self._stop_event.is_set():
             if not self._auto_enabled.get() or self._profile is None:
-                time.sleep(0.15)
+                self._stop_event.wait(0.15)
                 continue
             try:
                 board_reg, tray_reg = self._capturer.resolve_regions(self._profile)
@@ -353,7 +426,8 @@ class AssistantMainWindow:
                     self.root.after(0, lambda m=status_msg: self._set_status(f"自動追蹤：{m}"))
             except Exception:
                 pass
-            time.sleep(0.12)
+            interval = 1.0 / max(0.5, self._detect_hz)
+            self._stop_event.wait(interval)
 
     def _apply_results(
         self,

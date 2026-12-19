@@ -171,6 +171,41 @@ class TestVisionBlur(unittest.TestCase):
                 )
             prev_colors = active_colors
 
+    def test_loose_board_crop_and_long_bar_disambiguation(self) -> None:
+        """驗證當棋盤框選偏寬（含外框 +10%）時，1x5 直條不會被誤判為 1x4。"""
+        shape_map = {s.name: s for s in STANDARD_SHAPES}
+        expected_tray: list[BlockShape | None] = [
+            shape_map["2x3_1"],
+            shape_map["J4_0"],
+            shape_map["1x5_1"],
+        ]
+        # 繪製具立體接縫的方塊（模擬真實遊戲），且單格約為棋盤單格的 0.46 倍
+        tray_img = np.full((150, 312, 3), (85, 144, 194), dtype=np.uint8)
+        colors_bgr = [(45, 135, 240), (220, 190, 55), (210, 95, 185)]
+        cell_px = 18
+        for slot_idx, shape in enumerate(expected_tray):
+            assert shape is not None
+            slot_w = 312 // 3
+            ox = slot_idx * slot_w + slot_w // 2 - (shape.width * cell_px) // 2
+            oy = 75 - (shape.height * cell_px) // 2
+            col = colors_bgr[slot_idx]
+            for r, c in shape.cells:
+                x0, y0 = ox + c * cell_px, oy + r * cell_px
+                cv2.rectangle(tray_img, (x0, y0), (x0 + cell_px - 1, y0 + cell_px - 1), col, -1)
+                # 模擬真實方塊的立體高光與陰影接縫
+                cv2.rectangle(tray_img, (x0, y0), (x0 + cell_px - 1, y0 + cell_px - 1), (40, 40, 40), 1)
+                cv2.line(tray_img, (x0 + 1, y0 + 1), (x0 + cell_px - 2, y0 + 1), (245, 245, 245), 1)
+
+        board_img = _render_synthetic_board([[False] * 8 for _ in range(8)], cell_px=39)
+        cal = auto_calibrate_colors(board_img, tray_img)
+        # 故意傳入偏大 +10% 的 board_cell_px（模擬框選包含棋盤外框）
+        tray_det = BlockDetector().detect_tray(tray_img, cal, board_cell_px=42.8)
+        for idx, exp in enumerate(expected_tray):
+            got = tray_det[idx]
+            self.assertIsNotNone(got, f"Slot {idx} missed")
+            assert got is not None and exp is not None
+            self.assertEqual(got.cells, exp.cells, f"Slot {idx}: expected {exp.name}, got {got.name}")
+
 
 if __name__ == "__main__":
     unittest.main()

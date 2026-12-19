@@ -179,7 +179,7 @@ def adaptive_calibrate_colors(
     """
     tray_bg_lab, tray_threshold = _estimate_tray_background(tray_bgr)
     labs, chromas, textures = _extract_board_cell_features(board_bgr)
-    tray_cell_scale = prev_colors.tray_cell_scale if prev_colors is not None else 0.52
+    tray_cell_scale = prev_colors.tray_cell_scale if prev_colors is not None else 0.48
 
     if prev_colors is not None:
         tray_shift = lab_distance_scalar(tray_bg_lab, prev_colors.tray_bg_lab)

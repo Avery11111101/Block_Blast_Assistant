@@ -120,17 +120,74 @@ def find_shape_by_cells(cells: frozenset[tuple[int, int]]) -> BlockShape:
     return BlockShape(name="custom", cells=norm, confidence=1.0)
 
 
+def _compute_shape_seam_ratio(
+    shape: BlockShape,
+    gy: np.ndarray,
+    gx: np.ndarray,
+) -> float | None:
+    """
+    評估候選形狀的內部接縫位置是否與實際方塊立體邊界梯度對齊。
+    回傳 seam_grad / mid_grad 比值；若形狀無內部接縫（如 1x1、D2、D3）則回傳 None。
+    """
+    mh, mw = gy.shape
+    if mh < 6 or mw < 6:
+        return None
+
+    cell_h = mh / float(shape.height)
+    cell_w = mw / float(shape.width)
+
+    h_seams: list[float] = []
+    v_seams: list[float] = []
+    mid_gy_vals: list[float] = []
+    mid_gx_vals: list[float] = []
+
+    cells = shape.cells
+    for r, c in cells:
+        y_mid0 = max(0, int(round((r + 0.35) * cell_h)))
+        y_mid1 = min(mh, max(y_mid0 + 1, int(round((r + 0.65) * cell_h))))
+        x_mid0 = max(0, int(round((c + 0.35) * cell_w)))
+        x_mid1 = min(mw, max(x_mid0 + 1, int(round((c + 0.65) * cell_w))))
+        mid_gy_vals.append(float(gy[y_mid0:y_mid1, x_mid0:x_mid1].mean()))
+        mid_gx_vals.append(float(gx[y_mid0:y_mid1, x_mid0:x_mid1].mean()))
+
+        if (r + 1, c) in cells:
+            sy = int(round((r + 1) * cell_h))
+            sx0 = max(0, int(round((c + 0.2) * cell_w)))
+            sx1 = min(mw, max(sx0 + 1, int(round((c + 0.8) * cell_w))))
+            h_seams.append(float(gy[max(0, sy - 1) : min(mh, sy + 2), sx0:sx1].mean()))
+
+        if (r, c + 1) in cells:
+            sx = int(round((c + 1) * cell_w))
+            sy0 = max(0, int(round((r + 0.2) * cell_h)))
+            sy1 = min(mh, max(sy0 + 1, int(round((r + 0.8) * cell_h))))
+            v_seams.append(float(gx[sy0:sy1, max(0, sx - 1) : min(mw, sx + 2)].mean()))
+
+    if not h_seams and not v_seams:
+        return None
+
+    ratios: list[float] = []
+    if h_seams:
+        mid_y = max(4.0, float(np.mean(mid_gy_vals)))
+        ratios.append(float(np.mean(h_seams)) / mid_y)
+    if v_seams:
+        mid_x = max(4.0, float(np.mean(mid_gx_vals)))
+        ratios.append(float(np.mean(v_seams)) / mid_x)
+    return float(np.mean(ratios))
+
+
 def match_mask_to_shape(
     binary_mask: np.ndarray,
     expected_cell_px: float | None = None,
+    crop_bgr: np.ndarray | None = None,
 ) -> tuple[BlockShape, float]:
     """
     將裁切後的前景二值遮罩與標準形狀庫進行抗模糊比對。
 
-    結合三項特徵：
+    結合四項特徵：
     1. 縮放後的遮罩 IoU（交併比），對抗模糊與雜訊極具魯棒性
     2. 外框長寬比相符度
     3. （若提供 expected_cell_px）預期格數尺寸相符度，用於區分 1x1 / 2x2 / 3x3 與不同長度直線
+    4. （若提供 crop_bgr 且畫面具可見方塊接縫）內部接縫梯度對齊度，精準區分 1x4 vs 1x5 等長條與實心矩形
     """
     if binary_mask.size == 0 or np.count_nonzero(binary_mask) == 0:
         return BlockShape(name="empty", cells=frozenset(), confidence=0.0), 0.0
@@ -139,9 +196,15 @@ def match_mask_to_shape(
     mh, mw = mask_bin.shape[:2]
     mask_aspect = mw / max(1.0, float(mh))
 
-    best_shape = STANDARD_SHAPES[0]
-    best_score = -1.0
-    best_iou = 0.0
+    gy: np.ndarray | None = None
+    gx: np.ndarray | None = None
+    if crop_bgr is not None and crop_bgr.shape[:2] == (mh, mw) and mh >= 6 and mw >= 6:
+        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+        gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+
+    candidates: list[tuple[BlockShape, float, float, float | None, float | None]] = []
+    max_seam_ratio = 0.0
 
     for shape in STANDARD_SHAPES:
         tmpl = _SHAPE_TEMPLATES[shape.name]
@@ -161,16 +224,44 @@ def match_mask_to_shape(
         iou = inter / max(1, union)
 
         # 3. 尺寸相符度（利用棋盤單格推算的預覽單格像素）
+        size_score: float | None = None
         if expected_cell_px is not None and expected_cell_px > 2.0:
             est_w = mw / expected_cell_px
             est_h = mh / expected_cell_px
-            # 模糊會讓外框稍微外擴約 0.1~0.25 格，故允許輕微正向偏移
             err_w = abs(est_w - shape.width) / max(1.0, shape.width)
             err_h = abs(est_h - shape.height) / max(1.0, shape.height)
             size_score = max(0.0, 1.0 - 0.65 * (err_w + err_h))
-            score = 0.52 * iou + 0.16 * aspect_ratio + 0.32 * size_score
+
+        # 4. 內部方塊接縫對齊度（僅當影像具有足夠清晰的立體接縫時啟用）
+        seam_ratio: float | None = None
+        if gy is not None and gx is not None:
+            seam_ratio = _compute_shape_seam_ratio(shape, gy, gx)
+            if seam_ratio is not None and seam_ratio > max_seam_ratio:
+                max_seam_ratio = seam_ratio
+
+        candidates.append((shape, iou, aspect_ratio, size_score, seam_ratio))
+
+    use_seams = max_seam_ratio >= 1.85
+    best_shape = STANDARD_SHAPES[0]
+    best_score = -1.0
+    best_iou = 0.0
+
+    for shape, iou, aspect_ratio, size_score, seam_ratio in candidates:
+        if use_seams:
+            if seam_ratio is None:
+                seam_score = 0.30
+            else:
+                seam_score = float(np.clip((seam_ratio - 1.0) / 3.5, 0.0, 1.0))
+
+            if size_score is not None:
+                score = 0.42 * iou + 0.13 * aspect_ratio + 0.25 * size_score + 0.20 * seam_score
+            else:
+                score = 0.58 * iou + 0.17 * aspect_ratio + 0.25 * seam_score
         else:
-            score = 0.78 * iou + 0.22 * aspect_ratio
+            if size_score is not None:
+                score = 0.52 * iou + 0.16 * aspect_ratio + 0.32 * size_score
+            else:
+                score = 0.78 * iou + 0.22 * aspect_ratio
 
         if score > best_score:
             best_score = score
