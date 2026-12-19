@@ -505,7 +505,94 @@ pub fn resize_area_f32(src: &GrayF32Image, dst_w: usize, dst_h: usize) -> GrayF3
     out
 }
 
-/// 矩形結構元素膨脹（分離式水平 + 垂直）。
+/// BGR 3 通道影像縮放（縮小時採區域平均 `INTER_AREA`，放大時採雙線性內插）。
+pub fn resize_bgr(src: &BgrImage, dst_w: usize, dst_h: usize) -> BgrImage {
+    if src.width == dst_w && src.height == dst_h {
+        return src.clone();
+    }
+    let mut out = BgrImage::new(dst_w, dst_h, [0, 0, 0]);
+    if src.width == 0 || src.height == 0 || dst_w == 0 || dst_h == 0 {
+        return out;
+    }
+
+    let scale_x = src.width as f32 / dst_w as f32;
+    let scale_y = src.height as f32 / dst_h as f32;
+
+    if scale_x >= 1.0 && scale_y >= 1.0 {
+        for dy in 0..dst_h {
+            let sy0 = dy as f32 * scale_y;
+            let sy1 = ((dy + 1) as f32 * scale_y).min(src.height as f32);
+            let iy0 = sy0.floor() as usize;
+            let iy1 = (sy1.ceil() as usize).min(src.height);
+
+            for dx in 0..dst_w {
+                let sx0 = dx as f32 * scale_x;
+                let sx1 = ((dx + 1) as f32 * scale_x).min(src.width as f32);
+                let ix0 = sx0.floor() as usize;
+                let ix1 = (sx1.ceil() as usize).min(src.width);
+
+                let mut acc = [0.0f32; 3];
+                let mut w_sum = 0.0f32;
+                for sy in iy0..iy1 {
+                    let wy = (sy1.min((sy + 1) as f32) - sy0.max(sy as f32)).max(0.0);
+                    if wy <= 0.0 {
+                        continue;
+                    }
+                    for sx in ix0..ix1 {
+                        let wx = (sx1.min((sx + 1) as f32) - sx0.max(sx as f32)).max(0.0);
+                        let w = wx * wy;
+                        let p = src.pixel(sx, sy);
+                        acc[0] += p[0] as f32 * w;
+                        acc[1] += p[1] as f32 * w;
+                        acc[2] += p[2] as f32 * w;
+                        w_sum += w;
+                    }
+                }
+                if w_sum > 0.0 {
+                    out.set_pixel(
+                        dx,
+                        dy,
+                        [
+                            (acc[0] / w_sum).clamp(0.0, 255.0).round() as u8,
+                            (acc[1] / w_sum).clamp(0.0, 255.0).round() as u8,
+                            (acc[2] / w_sum).clamp(0.0, 255.0).round() as u8,
+                        ],
+                    );
+                }
+            }
+        }
+    } else {
+        for dy in 0..dst_h {
+            let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (src.height - 1) as f32);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(src.height - 1);
+            let fy = sy - y0 as f32;
+
+            for dx in 0..dst_w {
+                let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (src.width - 1) as f32);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(src.width - 1);
+                let fx = sx - x0 as f32;
+
+                let p00 = src.pixel(x0, y0);
+                let p10 = src.pixel(x1, y0);
+                let p01 = src.pixel(x0, y1);
+                let p11 = src.pixel(x1, y1);
+                let mut rgb = [0u8; 3];
+                for c in 0..3 {
+                    let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
+                    let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
+                    rgb[c] = (top * (1.0 - fy) + bot * fy)
+                        .clamp(0.0, 255.0)
+                        .round() as u8;
+                }
+                out.set_pixel(dx, dy, rgb);
+            }
+        }
+    }
+
+    out
+}
 pub fn morph_dilate_rect(mask: &MaskImage, k_size: usize) -> MaskImage {
     let w = mask.width;
     let h = mask.height;
@@ -743,4 +830,29 @@ pub fn percentile_f32(values: &mut [f32], q: f32) -> f32 {
     let hi = pos.ceil() as usize;
     let frac = pos - lo as f32;
     values[lo] * (1.0 - frac) + values[hi] * frac
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_bgr_downscale_and_upscale() {
+        let mut img = BgrImage::new(4, 4, [10, 20, 30]);
+        img.set_pixel(0, 0, [100, 150, 200]);
+        img.set_pixel(1, 0, [100, 150, 200]);
+        img.set_pixel(0, 1, [100, 150, 200]);
+        img.set_pixel(1, 1, [100, 150, 200]);
+
+        let down = resize_bgr(&img, 2, 2);
+        assert_eq!(down.width, 2);
+        assert_eq!(down.height, 2);
+        assert_eq!(down.pixel(0, 0), [100, 150, 200]);
+        assert_eq!(down.pixel(1, 1), [10, 20, 30]);
+
+        let up = resize_bgr(&down, 4, 4);
+        assert_eq!(up.width, 4);
+        assert_eq!(up.height, 4);
+        assert_eq!(up.pixel(0, 0), [100, 150, 200]);
+    }
 }

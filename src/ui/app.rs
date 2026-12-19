@@ -941,7 +941,7 @@ impl AssistantApp {
         };
 
         let mut finish_with: Option<(Option<Region>, Option<Region>, bool)> = None;
-        let viewport_id = egui::ViewportId::from("mac_region_selector");
+        let viewport_id = egui::ViewportId::from_hash_of("mac_region_selector");
         let builder = egui::ViewportBuilder::default()
             .with_title("螢幕區域框選")
             .with_decorations(false)
@@ -1297,4 +1297,13 @@ fn spawn_auto_monitor(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mac_overlay_viewport_id_compiles() {
+        let id = egui::ViewportId::from_hash_of("mac_region_selector");
+        assert_ne!(id, egui::ViewportId::ROOT);
+    }
 }
