@@ -6,6 +6,7 @@ pub mod board_canvas;
 pub mod drag_debug_panel;
 pub mod fonts;
 pub mod hotkey_listener;
+pub mod mac_overlay;
 pub mod mac_permission_gate;
 pub mod region_selector;
 pub mod tray_panel;

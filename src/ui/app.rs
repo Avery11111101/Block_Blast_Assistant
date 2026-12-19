@@ -34,6 +34,8 @@ use crate::ui::drag_debug_panel::{draw_drag_debug_panel, DragDebugAction};
 use crate::ui::fonts::configure_chinese_fonts;
 use crate::ui::hotkey_listener::{start_hotkey_listener, HotkeyEvent};
 #[cfg(target_os = "macos")]
+use crate::ui::mac_overlay::{show_mac_overlay_viewport, MacOverlayCalibration};
+#[cfg(target_os = "macos")]
 use crate::ui::mac_permission_gate::{draw_mac_permission_gate, MacPermissionAction};
 #[cfg(windows)]
 use crate::ui::region_selector::select_screen_region;
@@ -77,18 +79,6 @@ enum UiMessage {
         error: Option<String>,
         debug_record: Option<DragSessionDebugRecord>,
     },
-}
-
-#[cfg(target_os = "macos")]
-struct MacOverlayCalibration {
-    step: u8,
-    drag_start: Option<egui::Pos2>,
-    drag_current: Option<egui::Pos2>,
-    board_region: Option<Region>,
-    restore_auto: bool,
-    screen_bounds: Option<Region>,
-    bg_texture: Option<egui::TextureHandle>,
-    capture_error: Option<String>,
 }
 
 /// 8×8 方塊消除獨立輔助視窗應用程式。
@@ -1258,155 +1248,7 @@ impl AssistantApp {
             return;
         };
 
-        let mut finish_with: Option<(Option<Region>, Option<Region>, bool)> = None;
-        let viewport_id = egui::ViewportId::from_hash_of("mac_region_selector");
-        let mut builder = egui::ViewportBuilder::default()
-            .with_title("螢幕區域框選")
-            .with_decorations(false)
-            .with_always_on_top();
-        if let Some(bounds) = overlay.screen_bounds {
-            builder = builder
-                .with_position([bounds.left as f32, bounds.top as f32])
-                .with_inner_size([bounds.width as f32, bounds.height as f32]);
-        } else {
-            builder = builder.with_transparent(true).with_maximized(true);
-        }
-
-        ctx.show_viewport_immediate(viewport_id, builder, |ov_ctx, _class| {
-            let esc = ov_ctx.input(|i| i.key_pressed(egui::Key::Escape));
-            if esc {
-                finish_with = Some((None, None, overlay.restore_auto));
-                ov_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                return;
-            }
-
-            let outer_origin = overlay
-                .screen_bounds
-                .map(|b| egui::pos2(b.left as f32, b.top as f32))
-                .or_else(|| ov_ctx.input(|i| i.viewport().outer_rect).map(|r| r.min))
-                .unwrap_or(egui::Pos2::ZERO);
-
-            let frame_fill = if overlay.bg_texture.is_some() {
-                Color32::from_rgb(11, 17, 32)
-            } else {
-                Color32::from_rgba_unmultiplied(11, 17, 32, 90)
-            };
-
-            egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(frame_fill))
-                .show(ov_ctx, |ui| {
-                    let rect = ui.max_rect();
-                    let painter = ui.painter();
-
-                    // 先鋪滿主螢幕截圖底圖，避免 macOS 透明視窗呈現全黑
-                    if let Some(ref tex) = overlay.bg_texture {
-                        painter.image(
-                            tex.id(),
-                            rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                        painter.rect_filled(
-                            rect,
-                            Rounding::ZERO,
-                            Color32::from_rgba_unmultiplied(11, 17, 32, 85),
-                        );
-                    }
-
-                    let resp = ui.interact(
-                        rect,
-                        ui.id().with("mac_drag_canvas"),
-                        egui::Sense::click_and_drag(),
-                    );
-
-                    if resp.drag_started() {
-                        overlay.drag_start = resp.interact_pointer_pos();
-                        overlay.drag_current = overlay.drag_start;
-                    } else if resp.dragged() {
-                        overlay.drag_current = resp.interact_pointer_pos();
-                    } else if resp.drag_stopped() {
-                        if let (Some(p0), Some(p1)) = (overlay.drag_start, overlay.drag_current) {
-                            let min_x = p0.x.min(p1.x);
-                            let min_y = p0.y.min(p1.y);
-                            let w = (p0.x - p1.x).abs().round() as i32;
-                            let h = (p0.y - p1.y).abs().round() as i32;
-                            if w >= 20 && h >= 20 {
-                                let abs_reg = Region::new(
-                                    (outer_origin.x + min_x).round() as i32,
-                                    (outer_origin.y + min_y).round() as i32,
-                                    w,
-                                    h,
-                                );
-                                if overlay.step == 0 {
-                                    overlay.board_region = Some(abs_reg);
-                                    overlay.step = 1;
-                                    overlay.drag_start = None;
-                                    overlay.drag_current = None;
-                                } else {
-                                    finish_with =
-                                        Some((overlay.board_region, Some(abs_reg), overlay.restore_auto));
-                                    ov_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                    return;
-                                }
-                            } else {
-                                overlay.drag_start = None;
-                                overlay.drag_current = None;
-                            }
-                        }
-                    }
-
-                    let prompt = if let Some(ref err) = overlay.capture_error {
-                        format!("⚠️ {err}（按 Esc 取消）")
-                    } else if overlay.step == 0 {
-                        "步驟 1/2：請拖曳框選「8×8 棋盤」範圍（按 Esc 取消）".to_string()
-                    } else {
-                        "步驟 2/2：請拖曳框選「下方三個待放方塊」區域（按 Esc 取消）".to_string()
-                    };
-
-                    let banner_rect = egui::Rect::from_center_size(
-                        egui::pos2(rect.center().x, 42.0),
-                        egui::vec2(620.0, 40.0),
-                    );
-                    painter.rect_filled(
-                        banner_rect,
-                        Rounding::same(8.0),
-                        Color32::from_rgba_unmultiplied(15, 23, 42, 235),
-                    );
-                    painter.rect_stroke(
-                        banner_rect,
-                        Rounding::same(8.0),
-                        Stroke::new(1.5_f32, Color32::from_rgb(56, 189, 248)),
-                    );
-                    painter.text(
-                        banner_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        prompt,
-                        egui::FontId::proportional(14.5),
-                        Color32::WHITE,
-                    );
-
-                    if let (Some(p0), Some(p1)) = (overlay.drag_start, overlay.drag_current) {
-                        let sel = egui::Rect::from_two_pos(p0, p1);
-                        painter.rect_filled(
-                            sel,
-                            Rounding::ZERO,
-                            Color32::from_rgba_unmultiplied(56, 189, 248, 45),
-                        );
-                        painter.rect_stroke(
-                            sel,
-                            Rounding::ZERO,
-                            Stroke::new(2.5_f32, Color32::from_rgb(34, 211, 238)),
-                        );
-                        painter.text(
-                            egui::pos2(sel.min.x + 6.0, (sel.min.y - 22.0).max(68.0)),
-                            egui::Align2::LEFT_TOP,
-                            format!("{} × {}", sel.width().round() as i32, sel.height().round() as i32),
-                            egui::FontId::proportional(14.0),
-                            Color32::from_rgb(248, 250, 252),
-                        );
-                    }
-                });
-        });
+        let finish_with = show_mac_overlay_viewport(ctx, &mut overlay);
 
         if let Some((board_reg, tray_reg, restore_auto)) = finish_with {
             let selected_title = self.selected_window.clone();
