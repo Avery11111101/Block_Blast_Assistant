@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Rounding, Stroke, Vec2};
 
+use crate::automation::mouse_drag::{execute_plan_drag, AutoDragConfig};
 use crate::capture::screen_capture::ScreenCapturer;
 use crate::capture::stability::FrameStabilityDetector;
 use crate::capture::window_tracker::{find_window_by_title, list_visible_windows};
@@ -19,6 +20,7 @@ use crate::solver::search::BlockBlastSolver;
 use crate::ui::board_canvas::draw_board_canvas;
 use crate::ui::fonts::configure_chinese_fonts;
 use crate::ui::hotkey_listener::{start_hotkey_listener, HotkeyEvent};
+#[cfg(windows)]
 use crate::ui::region_selector::select_screen_region;
 use crate::ui::tray_panel::{draw_shape_editor_window, draw_tray_panel, ShapeEditorState};
 use crate::vision::block_detector::BlockDetector;
@@ -54,6 +56,20 @@ enum UiMessage {
         profile: Option<CalibrationProfile>,
         restore_auto: bool,
     },
+    AutoDragDone {
+        completed: usize,
+        total: usize,
+        error: Option<String>,
+    },
+}
+
+#[cfg(target_os = "macos")]
+struct MacOverlayCalibration {
+    step: u8,
+    drag_start: Option<egui::Pos2>,
+    drag_current: Option<egui::Pos2>,
+    board_region: Option<Region>,
+    restore_auto: bool,
 }
 
 /// 8×8 方塊消除獨立輔助視窗應用程式。
@@ -71,16 +87,24 @@ pub struct AssistantApp {
     detect_hz: f32,
     auto_interval_sec: f32,
     recalc_interval_sec: f32,
+    auto_play_enabled: bool,
+    drag_hold_ms: u64,
+    drag_duration_ms: u64,
+    drag_offset_cells_y: f32,
     selected_window: String,
     window_titles: Vec<String>,
     status_text: String,
     calibrating: bool,
+    #[cfg(target_os = "macos")]
+    mac_overlay: Option<MacOverlayCalibration>,
     editor: Option<ShapeEditorState>,
     pending_profile_save_at: Option<Instant>,
 
     // 背景執行緒通訊
     shared: Arc<Mutex<SharedRuntime>>,
     busy: Arc<AtomicBool>,
+    auto_play_running: Arc<AtomicBool>,
+    auto_play_abort: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     ui_tx: Sender<UiMessage>,
     ui_rx: Receiver<UiMessage>,
@@ -103,6 +127,18 @@ impl AssistantApp {
             .as_ref()
             .map_or(3.0, |p| p.recalc_interval_sec)
             .clamp(0.0, 15.0);
+        let drag_hold_ms = profile
+            .as_ref()
+            .map_or(160, |p| p.drag_hold_ms)
+            .clamp(40, 500);
+        let drag_duration_ms = profile
+            .as_ref()
+            .map_or(260, |p| p.drag_duration_ms)
+            .clamp(80, 800);
+        let drag_offset_cells_y = profile
+            .as_ref()
+            .map_or(-1.8, |p| p.drag_offset_cells_y)
+            .clamp(-4.0, 1.5);
         let last_colors = profile.as_ref().map(|p| p.colors);
         let selected_window = profile
             .as_ref()
@@ -126,6 +162,8 @@ impl AssistantApp {
             last_solve_at: None,
         }));
         let busy = Arc::new(AtomicBool::new(false));
+        let auto_play_running = Arc::new(AtomicBool::new(false));
+        let auto_play_abort = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let (ui_tx, ui_rx) = mpsc::channel();
@@ -152,14 +190,22 @@ impl AssistantApp {
             detect_hz,
             auto_interval_sec,
             recalc_interval_sec,
+            auto_play_enabled: false,
+            drag_hold_ms,
+            drag_duration_ms,
+            drag_offset_cells_y,
             selected_window,
             window_titles: Vec::new(),
             status_text,
             calibrating: false,
+            #[cfg(target_os = "macos")]
+            mac_overlay: None,
             editor: None,
             pending_profile_save_at: None,
             shared,
             busy,
+            auto_play_running,
+            auto_play_abort,
             stop_flag,
             ui_tx,
             ui_rx,
@@ -233,69 +279,125 @@ impl AssistantApp {
         // 暫時最小化輔助視窗避免遮擋遊戲畫面
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
 
-        let selected_title = self.selected_window.clone();
-        let detect_hz = self.detect_hz;
-        let recalc_interval_sec = self.recalc_interval_sec;
+        #[cfg(target_os = "macos")]
+        {
+            self.mac_overlay = Some(MacOverlayCalibration {
+                step: 0,
+                drag_start: None,
+                drag_current: None,
+                board_region: None,
+                restore_auto: was_auto,
+            });
+            ctx.request_repaint();
+            return;
+        }
+
+        #[cfg(windows)]
+        {
+            let selected_title = self.selected_window.clone();
+            let detect_hz = self.detect_hz;
+            let recalc_interval_sec = self.recalc_interval_sec;
+            let drag_hold_ms = self.drag_hold_ms;
+            let drag_duration_ms = self.drag_duration_ms;
+            let drag_offset_cells_y = self.drag_offset_cells_y;
+            let tx = self.ui_tx.clone();
+            let repaint_ctx = ctx.clone();
+
+            thread::spawn(move || {
+                // 等待視窗完成最小化動畫
+                thread::sleep(Duration::from_millis(160));
+
+                let board_reg = select_screen_region("步驟 1/2：請緊貼邊緣框選「8×8 棋盤」範圍");
+                let tray_reg = board_reg.and_then(|_| {
+                    select_screen_region("步驟 2/2：請框選「下方三個待放方塊」的完整區域")
+                });
+
+                let new_profile = build_calibrated_profile(
+                    board_reg,
+                    tray_reg,
+                    &selected_title,
+                    detect_hz,
+                    recalc_interval_sec,
+                    drag_hold_ms,
+                    drag_duration_ms,
+                    drag_offset_cells_y,
+                );
+
+                let _ = tx.send(UiMessage::CalibrationDone {
+                    profile: new_profile,
+                    restore_auto: was_auto,
+                });
+                repaint_ctx.request_repaint();
+            });
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = self.ui_tx.send(UiMessage::CalibrationDone {
+                profile: None,
+                restore_auto: was_auto,
+            });
+        }
+    }
+
+    fn trigger_auto_drag(&mut self, ctx: &egui::Context) {
+        let Some(ref profile) = self.profile else {
+            self.status_text = "尚未校準：請先框選棋盤與下方三塊區域".to_string();
+            return;
+        };
+        let Some(ref plan) = self.plan else {
+            self.status_text = "目前無可行解可執行拖曳".to_string();
+            return;
+        };
+        if plan.steps.is_empty() {
+            return;
+        }
+        if self
+            .auto_play_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        self.auto_play_abort.store(false, Ordering::Relaxed);
+        let profile = profile.clone();
+        let plan = plan.clone();
+        let config = AutoDragConfig {
+            hold_ms: self.drag_hold_ms,
+            duration_ms: self.drag_duration_ms,
+            offset_cells_y: self.drag_offset_cells_y,
+            step_pause_ms: 340,
+        };
+        let running = Arc::clone(&self.auto_play_running);
+        let abort = Arc::clone(&self.auto_play_abort);
         let tx = self.ui_tx.clone();
         let repaint_ctx = ctx.clone();
 
+        self.status_text = format!(
+            "🤖 自動拖曳中（共 {} 步，按 Esc 可立即停止）...",
+            plan.steps.len()
+        );
+
         thread::spawn(move || {
-            // 等待視窗完成最小化動畫
-            thread::sleep(Duration::from_millis(160));
-
-            let board_reg = select_screen_region("步驟 1/2：請緊貼邊緣框選「8×8 棋盤」範圍");
-            let tray_reg = board_reg.and_then(|_| {
-                select_screen_region("步驟 2/2：請框選「下方三個待放方塊」的完整區域")
-            });
-
-            let new_profile = match (board_reg, tray_reg) {
-                (Some(abs_board), Some(abs_tray)) => {
-                    let capturer = ScreenCapturer::new();
-                    let colors = match (
-                        capturer.capture_fused(abs_board, 3, 25),
-                        capturer.capture_fused(abs_tray, 3, 25),
-                    ) {
-                        (Ok(b_img), Ok(t_img)) => auto_calibrate_colors(&b_img, &t_img),
-                        _ => ColorCalibration::default(),
-                    };
-
-                    let win_info = if selected_title != FULLSCREEN_LABEL {
-                        find_window_by_title(&selected_title)
-                    } else {
-                        None
-                    };
-
-                    let profile = if let Some(win) = win_info {
-                        CalibrationProfile {
-                            window_title: Some(win.title),
-                            relative_to_window: true,
-                            detect_hz,
-                            recalc_interval_sec,
-                            board_region: abs_board.offset(-win.region.left, -win.region.top),
-                            tray_region: abs_tray.offset(-win.region.left, -win.region.top),
-                            colors,
-                        }
-                    } else {
-                        CalibrationProfile {
-                            window_title: None,
-                            relative_to_window: false,
-                            detect_hz,
-                            recalc_interval_sec,
-                            board_region: abs_board,
-                            tray_region: abs_tray,
-                            colors,
-                        }
-                    };
-                    let _ = save_profile(&profile, None);
-                    Some(profile)
-                }
-                _ => None,
+            let capturer = ScreenCapturer::new();
+            let (board_reg, tray_reg) = capturer.resolve_regions(&profile);
+            let total = plan.steps.len();
+            let res = execute_plan_drag(board_reg, tray_reg, &plan, config, &abort);
+            running.store(false, Ordering::Release);
+            let msg = match res {
+                Ok(completed) => UiMessage::AutoDragDone {
+                    completed,
+                    total,
+                    error: None,
+                },
+                Err(err) => UiMessage::AutoDragDone {
+                    completed: 0,
+                    total,
+                    error: Some(err),
+                },
             };
-
-            let _ = tx.send(UiMessage::CalibrationDone {
-                profile: new_profile,
-                restore_auto: was_auto,
-            });
+            let _ = tx.send(msg);
             repaint_ctx.request_repaint();
         });
     }
@@ -336,6 +438,13 @@ impl AssistantApp {
             match ev {
                 HotkeyEvent::ManualSolve => self.trigger_manual_capture(ctx),
                 HotkeyEvent::ToggleAuto => self.toggle_auto(),
+                HotkeyEvent::EmergencyStop => {
+                    self.auto_play_abort.store(true, Ordering::Relaxed);
+                    if self.auto_play_enabled {
+                        self.auto_play_enabled = false;
+                        self.status_text = "⛔ 已透過 Esc 緊急停止自動拖曳".to_string();
+                    }
+                }
             }
         }
 
@@ -347,10 +456,33 @@ impl AssistantApp {
                     tray_shapes,
                     plan,
                 } => {
+                    let has_plan = plan.as_ref().is_some_and(|p| !p.steps.is_empty());
                     self.detection = Some(detection);
                     self.tray_shapes = tray_shapes;
                     self.plan = plan;
                     self.update_status_from_plan();
+                    if self.auto_play_enabled
+                        && has_plan
+                        && !self.auto_play_running.load(Ordering::Acquire)
+                    {
+                        self.trigger_auto_drag(ctx);
+                    }
+                }
+                UiMessage::AutoDragDone {
+                    completed,
+                    total,
+                    error,
+                } => {
+                    self.sync_shared(true);
+                    if let Some(err) = error {
+                        self.auto_play_enabled = false;
+                        self.status_text = format!("自動拖曳失敗：{err}");
+                    } else if completed < total {
+                        self.status_text = format!("已中斷自動拖曳（完成 {completed}/{total} 步）");
+                    } else {
+                        self.status_text =
+                            format!("✅ 自動放置完成（{completed}/{total} 步），等待下一輪方塊");
+                    }
                 }
                 UiMessage::CalibrationDone {
                     profile,
@@ -564,6 +696,101 @@ impl eframe::App for AssistantApp {
                                 );
                             });
                         });
+
+                        #[cfg(target_os = "macos")]
+                        {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+
+                            // macOS iPhone 鏡像自動拖曳控制列
+                            let is_dragging = self.auto_play_running.load(Ordering::Acquire);
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut self.auto_play_enabled,
+                                    egui::RichText::new("🤖 iPhone鏡像自動拖曳")
+                                        .strong()
+                                        .color(Color32::from_rgb(250, 204, 21)),
+                                );
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if is_dragging {
+                                            let stop_btn = egui::Button::new(
+                                                egui::RichText::new("⛔ 停止 (Esc)")
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(220, 38, 38));
+                                            if ui.add(stop_btn).clicked() {
+                                                self.auto_play_abort.store(true, Ordering::Relaxed);
+                                                self.auto_play_enabled = false;
+                                            }
+                                        } else {
+                                            let drag_btn = egui::Button::new(
+                                                egui::RichText::new("▶ 執行本輪")
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(14, 116, 144));
+                                            if ui
+                                                .add_enabled(self.plan.is_some(), drag_btn)
+                                                .clicked()
+                                            {
+                                                self.trigger_auto_drag(ctx);
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("長壓放大：")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                let mut hold_f = self.drag_hold_ms as f32;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut hold_f, 60.0..=400.0)
+                                            .step_by(10.0)
+                                            .suffix("ms"),
+                                    )
+                                    .changed()
+                                {
+                                    self.drag_hold_ms = hold_f.round() as u64;
+                                    if let Some(ref mut p) = self.profile {
+                                        p.drag_hold_ms = self.drag_hold_ms;
+                                        self.pending_profile_save_at =
+                                            Some(Instant::now() + Duration::from_millis(400));
+                                    }
+                                }
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("拖曳偏移：")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.drag_offset_cells_y, -4.0..=1.0)
+                                            .step_by(0.1)
+                                            .suffix(" 格"),
+                                    )
+                                    .changed()
+                                {
+                                    if let Some(ref mut p) = self.profile {
+                                        p.drag_offset_cells_y = self.drag_offset_cells_y;
+                                        self.pending_profile_save_at =
+                                            Some(Instant::now() + Duration::from_millis(400));
+                                    }
+                                }
+                            });
+                        }
                     });
 
                 ui.add_space(6.0);
@@ -695,11 +922,227 @@ impl eframe::App for AssistantApp {
             self.tray_shapes[slot_idx] = new_shape;
             self.recompute_from_current_state();
         }
+
+        // macOS 全螢幕半透明框選覆蓋層
+        #[cfg(target_os = "macos")]
+        self.render_mac_overlay(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_flag.store(true, Ordering::Relaxed);
     }
+}
+
+#[cfg(target_os = "macos")]
+impl AssistantApp {
+    fn render_mac_overlay(&mut self, ctx: &egui::Context) {
+        let Some(mut overlay) = self.mac_overlay.take() else {
+            return;
+        };
+
+        let mut finish_with: Option<(Option<Region>, Option<Region>, bool)> = None;
+        let viewport_id = egui::ViewportId::from("mac_region_selector");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("螢幕區域框選")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_maximized(true);
+
+        ctx.show_viewport_immediate(viewport_id, builder, |ov_ctx, _class| {
+            let esc = ov_ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc {
+                finish_with = Some((None, None, overlay.restore_auto));
+                ov_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+
+            let outer_origin = ov_ctx
+                .input(|i| i.viewport().outer_rect)
+                .map(|r| r.min)
+                .unwrap_or(egui::Pos2::ZERO);
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(Color32::from_rgba_unmultiplied(11, 17, 32, 90)))
+                .show(ov_ctx, |ui| {
+                    let rect = ui.max_rect();
+                    let resp = ui.interact(
+                        rect,
+                        ui.id().with("mac_drag_canvas"),
+                        egui::Sense::click_and_drag(),
+                    );
+
+                    if resp.drag_started() {
+                        overlay.drag_start = resp.interact_pointer_pos();
+                        overlay.drag_current = overlay.drag_start;
+                    } else if resp.dragged() {
+                        overlay.drag_current = resp.interact_pointer_pos();
+                    } else if resp.drag_stopped() {
+                        if let (Some(p0), Some(p1)) = (overlay.drag_start, overlay.drag_current) {
+                            let min_x = p0.x.min(p1.x);
+                            let min_y = p0.y.min(p1.y);
+                            let w = (p0.x - p1.x).abs().round() as i32;
+                            let h = (p0.y - p1.y).abs().round() as i32;
+                            if w >= 20 && h >= 20 {
+                                let abs_reg = Region::new(
+                                    (outer_origin.x + min_x).round() as i32,
+                                    (outer_origin.y + min_y).round() as i32,
+                                    w,
+                                    h,
+                                );
+                                if overlay.step == 0 {
+                                    overlay.board_region = Some(abs_reg);
+                                    overlay.step = 1;
+                                    overlay.drag_start = None;
+                                    overlay.drag_current = None;
+                                } else {
+                                    finish_with =
+                                        Some((overlay.board_region, Some(abs_reg), overlay.restore_auto));
+                                    ov_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    return;
+                                }
+                            } else {
+                                overlay.drag_start = None;
+                                overlay.drag_current = None;
+                            }
+                        }
+                    }
+
+                    let painter = ui.painter();
+                    let prompt = if overlay.step == 0 {
+                        "步驟 1/2：請拖曳框選「8×8 棋盤」範圍（按 Esc 取消）"
+                    } else {
+                        "步驟 2/2：請拖曳框選「下方三個待放方塊」區域（按 Esc 取消）"
+                    };
+
+                    let banner_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.center().x, 42.0),
+                        egui::vec2(520.0, 40.0),
+                    );
+                    painter.rect_filled(
+                        banner_rect,
+                        Rounding::same(8.0),
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 230),
+                    );
+                    painter.rect_stroke(
+                        banner_rect,
+                        Rounding::same(8.0),
+                        Stroke::new(1.5, Color32::from_rgb(56, 189, 248)),
+                    );
+                    painter.text(
+                        banner_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        prompt,
+                        egui::FontId::proportional(15.0),
+                        Color32::WHITE,
+                    );
+
+                    if let (Some(p0), Some(p1)) = (overlay.drag_start, overlay.drag_current) {
+                        let sel = egui::Rect::from_two_pos(p0, p1);
+                        painter.rect_filled(
+                            sel,
+                            Rounding::ZERO,
+                            Color32::from_rgba_unmultiplied(56, 189, 248, 40),
+                        );
+                        painter.rect_stroke(
+                            sel,
+                            Rounding::ZERO,
+                            Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+                        );
+                    }
+                });
+        });
+
+        if let Some((board_reg, tray_reg, restore_auto)) = finish_with {
+            let selected_title = self.selected_window.clone();
+            let detect_hz = self.detect_hz;
+            let recalc_interval_sec = self.recalc_interval_sec;
+            let drag_hold_ms = self.drag_hold_ms;
+            let drag_duration_ms = self.drag_duration_ms;
+            let drag_offset_cells_y = self.drag_offset_cells_y;
+            let tx = self.ui_tx.clone();
+            let repaint_ctx = ctx.clone();
+
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(120));
+                let new_profile = build_calibrated_profile(
+                    board_reg,
+                    tray_reg,
+                    &selected_title,
+                    detect_hz,
+                    recalc_interval_sec,
+                    drag_hold_ms,
+                    drag_duration_ms,
+                    drag_offset_cells_y,
+                );
+                let _ = tx.send(UiMessage::CalibrationDone {
+                    profile: new_profile,
+                    restore_auto,
+                });
+                repaint_ctx.request_repaint();
+            });
+        } else {
+            self.mac_overlay = Some(overlay);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_calibrated_profile(
+    board_reg: Option<Region>,
+    tray_reg: Option<Region>,
+    selected_title: &str,
+    detect_hz: f32,
+    recalc_interval_sec: f32,
+    drag_hold_ms: u64,
+    drag_duration_ms: u64,
+    drag_offset_cells_y: f32,
+) -> Option<CalibrationProfile> {
+    let (abs_board, abs_tray) = (board_reg?, tray_reg?);
+    let capturer = ScreenCapturer::new();
+    let colors = match (
+        capturer.capture_fused(abs_board, 3, 25),
+        capturer.capture_fused(abs_tray, 3, 25),
+    ) {
+        (Ok(b_img), Ok(t_img)) => auto_calibrate_colors(&b_img, &t_img),
+        _ => ColorCalibration::default(),
+    };
+
+    let win_info = if selected_title != FULLSCREEN_LABEL {
+        find_window_by_title(selected_title)
+    } else {
+        None
+    };
+
+    let profile = if let Some(win) = win_info {
+        CalibrationProfile {
+            window_title: Some(win.title),
+            relative_to_window: true,
+            detect_hz,
+            recalc_interval_sec,
+            drag_hold_ms,
+            drag_duration_ms,
+            drag_offset_cells_y,
+            board_region: abs_board.offset(-win.region.left, -win.region.top),
+            tray_region: abs_tray.offset(-win.region.left, -win.region.top),
+            colors,
+        }
+    } else {
+        CalibrationProfile {
+            window_title: None,
+            relative_to_window: false,
+            detect_hz,
+            recalc_interval_sec,
+            drag_hold_ms,
+            drag_duration_ms,
+            drag_offset_cells_y,
+            board_region: abs_board,
+            tray_region: abs_tray,
+            colors,
+        }
+    };
+    let _ = save_profile(&profile, None);
+    Some(profile)
 }
 
 fn run_capture_and_solve(

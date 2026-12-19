@@ -137,9 +137,134 @@ impl ScreenCapturer {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    pub fn capture_region(&self, region: Region) -> Result<BgrImage, String> {
+        use std::ffi::c_void;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGPoint {
+            x: f64,
+            y: f64,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGSize {
+            width: f64,
+            height: f64,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGRect {
+            origin: CGPoint,
+            size: CGSize,
+        }
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFRelease(cf: *const c_void);
+            fn CFDataGetLength(the_data: *const c_void) -> isize;
+            fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
+        }
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGWindowListCreateImage(
+                screen_bounds: CGRect,
+                list_option: u32,
+                window_id: u32,
+                image_option: u32,
+            ) -> *const c_void;
+            fn CGImageGetWidth(image: *const c_void) -> usize;
+            fn CGImageGetHeight(image: *const c_void) -> usize;
+            fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
+            fn CGImageGetBitsPerPixel(image: *const c_void) -> usize;
+            fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
+            fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
+        }
+
+        let target_w = region.width.max(1) as usize;
+        let target_h = region.height.max(1) as usize;
+        let rect = CGRect {
+            origin: CGPoint {
+                x: region.left as f64,
+                y: region.top as f64,
+            },
+            size: CGSize {
+                width: target_w as f64,
+                height: target_h as f64,
+            },
+        };
+
+        // kCGWindowListOptionOnScreenOnly (1)
+        // kCGWindowImageBoundsIgnoreFraming (1) | kCGWindowImageNominalResolution (16)
+        unsafe {
+            let image = CGWindowListCreateImage(rect, 1, 0, 1 | 16);
+            if image.is_null() {
+                return Err(
+                    "macOS 螢幕擷取失敗，請確認「系統設定 → 隱私權與安全性 → 螢幕錄製」已授權此程式"
+                        .to_string(),
+                );
+            }
+
+            let img_w = CGImageGetWidth(image);
+            let img_h = CGImageGetHeight(image);
+            let bytes_per_row = CGImageGetBytesPerRow(image);
+            let bpp = CGImageGetBitsPerPixel(image);
+            let provider = CGImageGetDataProvider(image);
+            if provider.is_null() || img_w == 0 || img_h == 0 || bpp < 24 {
+                CFRelease(image);
+                return Err("無法讀取 macOS 螢幕影像像素格式".to_string());
+            }
+
+            let data = CGDataProviderCopyData(provider);
+            if data.is_null() {
+                CFRelease(image);
+                return Err("無法複製 macOS 螢幕影像資料".to_string());
+            }
+
+            let data_len = CFDataGetLength(data).max(0) as usize;
+            let ptr = CFDataGetBytePtr(data);
+            let bytes_per_pixel = (bpp / 8).max(3);
+            let mut bgr = Vec::with_capacity(img_w * img_h * 3);
+
+            if !ptr.is_null() && data_len >= img_h * bytes_per_row {
+                let raw = std::slice::from_raw_parts(ptr, data_len);
+                for y in 0..img_h {
+                    let row_start = y * bytes_per_row;
+                    for x in 0..img_w {
+                        let px = row_start + x * bytes_per_pixel;
+                        if px + 2 < raw.len() {
+                            // CoreGraphics 小端序 32-bit 為 BGRA
+                            bgr.push(raw[px]);
+                            bgr.push(raw[px + 1]);
+                            bgr.push(raw[px + 2]);
+                        }
+                    }
+                }
+            }
+
+            CFRelease(data);
+            CFRelease(image);
+
+            if bgr.len() != img_w * img_h * 3 {
+                return Err("macOS 螢幕影像緩衝區長度不符".to_string());
+            }
+
+            let img = BgrImage::from_raw(img_w, img_h, bgr);
+            if img_w != target_w || img_h != target_h {
+                Ok(crate::vision::img::resize_bgr(&img, target_w, target_h))
+            } else {
+                Ok(img)
+            }
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub fn capture_region(&self, _region: Region) -> Result<BgrImage, String> {
-        Err("螢幕擷取僅支援 Windows 平台".to_string())
+        Err("螢幕擷取僅支援 Windows 與 macOS 平台".to_string())
     }
 
     /// 連續擷取多幀並取逐像素中位數融合，有效抑制串流壓縮噪點與閃爍。

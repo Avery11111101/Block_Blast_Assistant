@@ -59,6 +59,18 @@ fn default_recalc_interval_sec() -> f32 {
     3.0
 }
 
+fn default_drag_hold_ms() -> u64 {
+    160
+}
+
+fn default_drag_duration_ms() -> u64 {
+    260
+}
+
+fn default_drag_offset_cells_y() -> f32 {
+    -1.8
+}
+
 /// CIE LAB 色彩校準參數（抵抗低畫質與偏色，數值採 OpenCV 8-bit 縮放慣例）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ColorCalibration {
@@ -98,6 +110,15 @@ pub struct CalibrationProfile {
     pub detect_hz: f32,
     #[serde(default = "default_recalc_interval_sec")]
     pub recalc_interval_sec: f32,
+    /// 長壓方塊等待放大至棋盤比例的時間（毫秒）。
+    #[serde(default = "default_drag_hold_ms")]
+    pub drag_hold_ms: u64,
+    /// 拖曳移動至目標格子的動畫時間（毫秒）。
+    #[serde(default = "default_drag_duration_ms")]
+    pub drag_duration_ms: u64,
+    /// 手機/iPhone 鏡像拖曳時方塊相對於游標的垂直偏移（以棋盤格數為單位，負值代表方塊在游標上方）。
+    #[serde(default = "default_drag_offset_cells_y")]
+    pub drag_offset_cells_y: f32,
     pub board_region: Region,
     pub tray_region: Region,
     #[serde(default)]

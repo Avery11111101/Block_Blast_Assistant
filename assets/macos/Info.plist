@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_TW</string>
+  <key>CFBundleDisplayName</key>
+  <string>Block Blast Assistant</string>
+  <key>CFBundleExecutable</key>
+  <string>block-blast-assistant</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.github.avery11111101.block-blast-assistant</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Block Blast Assistant</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>3.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>3.1.0</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>需要螢幕錄製權限以擷取 iPhone 鏡像或遊戲視窗畫面進行方塊辨識。</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>需要輔助使用權限以在 iPhone 鏡像視窗中執行自動拖曳放置方塊。</string>
+</dict>
+</plist>
