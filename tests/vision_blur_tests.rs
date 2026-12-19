@@ -272,3 +272,76 @@ fn test_legacy_profile_json_compatibility() {
     assert_eq!(profile.board_region.width, 316);
     assert_eq!(profile.colors.tray_cell_scale, 0.48);
 }
+
+#[test]
+fn test_same_color_low_contrast_plaid_tray() {
+    let expected_tray = [
+        find_shape_by_name("1x3_1"),
+        find_shape_by_name("3x3"),
+        find_shape_by_name("3x3"),
+    ];
+
+    let width = 314usize;
+    let height = 122usize;
+    let cell_px = 18usize;
+
+    // 模擬粉紅直紋背景（相鄰直條僅有輕微明度差）
+    let mut tray_img = BgrImage::new(width, height, [180, 145, 225]);
+    for x in 0..width {
+        if (x / 24) % 2 == 1 {
+            for y in 0..height {
+                tray_img.set_pixel(x, y, [186, 151, 232]);
+            }
+        }
+    }
+
+    // 先驗證空槽位在條紋背景下不會誤偵測出任何方塊
+    let board_img = render_synthetic_board(&[[false; 8]; 8], 39, [58, 45, 72], [48, 36, 60]);
+    let empty_cal = auto_calibrate_colors(&board_img, &tray_img);
+    let empty_det = BlockDetector::default().detect_tray(&tray_img, &empty_cal, Some(39.0));
+    assert!(
+        empty_det.iter().all(|s| s.is_none()),
+        "Empty striped tray should not trigger false positives"
+    );
+
+    // 繪製同色系粉紅格紋方塊（Slot 0 與 Slot 2）及對比色藍色方塊（Slot 1）
+    for (slot_idx, shape_opt) in expected_tray.iter().enumerate() {
+        let shape = shape_opt.as_ref().unwrap();
+        let slot_w = width / 3;
+        let ox = slot_idx * slot_w + slot_w / 2 - (shape.width() * cell_px) / 2;
+        let oy = height / 2 - (shape.height() * cell_px) / 2;
+
+        let (base_col, bevel_col, hi_col) = if slot_idx == 1 {
+            ([225u8, 165, 100], [170, 110, 55], [245, 215, 175])
+        } else {
+            // 本體色彩與背景極度接近（粉紅配粉紅）
+            ([174u8, 138, 220], [130, 82, 188], [218, 195, 245])
+        };
+
+        for &(r, c) in &shape.cells {
+            let x0 = ox + c as usize * cell_px;
+            let y0 = oy + r as usize * cell_px;
+            draw_rect_filled(&mut tray_img, x0, y0, x0 + cell_px, y0 + cell_px, base_col);
+            draw_rect_border(&mut tray_img, x0, y0, x0 + cell_px, y0 + cell_px, bevel_col);
+            for x in (x0 + 2)..(x0 + cell_px - 2) {
+                tray_img.set_pixel(x, y0 + 2, hi_col);
+            }
+        }
+    }
+
+    let degraded_tray = gaussian_blur_3x3_bgr(&tray_img);
+    let cal = auto_calibrate_colors(&board_img, &degraded_tray);
+    let tray_det = BlockDetector::default().detect_tray(&degraded_tray, &cal, Some(39.0));
+
+    for idx in 0..3 {
+        let exp = expected_tray[idx].as_ref().unwrap();
+        let got = tray_det[idx]
+            .as_ref()
+            .unwrap_or_else(|| panic!("Slot {idx} should be detected even with same-color theme"));
+        assert_eq!(
+            got.cells, exp.cells,
+            "Slot {idx}: expected {}, got {}",
+            exp.name, got.name
+        );
+    }
+}

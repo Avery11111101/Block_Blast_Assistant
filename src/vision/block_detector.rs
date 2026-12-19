@@ -4,8 +4,8 @@ use crate::models::{BlockShape, ColorCalibration};
 use crate::shapes::match_mask_to_shape;
 use crate::vision::color_model::lab_distance_map;
 use crate::vision::img::{
-    bgr_to_lab, connected_components_8, gaussian_blur_3x3_bgr, morph_close, morph_open, BgrImage,
-    GrayF32Image, MaskImage,
+    bgr_to_gray_f32, bgr_to_lab, connected_components_8, fill_holes, gaussian_blur_3x3_bgr,
+    morph_close, morph_open, percentile_f32, sobel_3x3_abs, BgrImage, GrayF32Image, MaskImage,
 };
 
 /// 將下方區域切分為三個獨立槽位，並抵抗模糊進行方塊形狀辨識。
@@ -43,6 +43,20 @@ impl BlockDetector {
         let lab_img = bgr_to_lab(&smoothed);
         let dist_map = lab_distance_map(&lab_img, colors.tray_bg_lab);
 
+        // 計算邊緣梯度強度，輔助辨識與背景相近色（低色彩對比）的方塊外框與格紋
+        let gray_img = bgr_to_gray_f32(&smoothed);
+        let (gx, gy) = sobel_3x3_abs(&gray_img);
+        let mut edge_data = Vec::with_capacity(gx.data.len());
+        for (&vx, &vy) in gx.data.iter().zip(gy.data.iter()) {
+            edge_data.push(vx + vy);
+        }
+        let edge_map = GrayF32Image {
+            width: gx.width,
+            height: gx.height,
+            data: edge_data,
+        };
+        let edge_threshold = estimate_tray_edge_threshold(&edge_map);
+
         let w = dist_map.width;
         let h = dist_map.height;
         let expected_cell_px = board_cell_px
@@ -57,8 +71,15 @@ impl BlockDetector {
                 continue;
             }
             let slot_dist = crop_gray_cols(&dist_map, x0, x1);
+            let slot_edge = crop_gray_cols(&edge_map, x0, x1);
             let slot_bgr = tray_bgr.crop(x0, 0, x1, h);
-            *slot_crop = self.extract_slot_crop(&slot_dist, &slot_bgr, colors.tray_delta_threshold);
+            *slot_crop = self.extract_slot_crop(
+                &slot_dist,
+                &slot_edge,
+                &slot_bgr,
+                colors.tray_delta_threshold,
+                edge_threshold,
+            );
         }
 
         let active_indices: Vec<usize> = crops
@@ -123,24 +144,31 @@ impl BlockDetector {
     fn extract_slot_crop(
         &self,
         slot_dist: &GrayF32Image,
+        slot_edge: &GrayF32Image,
         slot_bgr: &BgrImage,
-        threshold: f32,
+        color_threshold: f32,
+        edge_threshold: f32,
     ) -> Option<(MaskImage, BgrImage)> {
         let sh = slot_dist.height;
         let sw = slot_dist.width;
         let slot_area = (sh * sw).max(1);
 
         let mut raw_mask = MaskImage::zeros(sw, sh);
-        for (dst, &d) in raw_mask.data.iter_mut().zip(slot_dist.data.iter()) {
-            if d >= threshold {
+        for (dst, (&d, &e)) in raw_mask
+            .data
+            .iter_mut()
+            .zip(slot_dist.data.iter().zip(slot_edge.data.iter()))
+        {
+            if d >= color_threshold || e >= edge_threshold {
                 *dst = 255;
             }
         }
 
-        // 形態學去噪：先閉運算填補模糊內部小縫，再開運算移除孤立雜點
+        // 形態學閉運算封閉外框縫隙 + 孔洞填充補齊同色系方塊內部 + 開運算移除背景細碎雜點
         let k_size = if sh.min(sw) < 120 { 3 } else { 5 };
         let closed = morph_close(&raw_mask, k_size);
-        let cleaned = morph_open(&closed, k_size);
+        let filled = fill_holes(&closed);
+        let cleaned = morph_open(&filled, k_size);
 
         let (labels, areas) = connected_components_8(&cleaned);
         let min_comp_area = ((slot_area as f32 * self.min_area_ratio) as usize).max(20);
@@ -183,6 +211,46 @@ impl BlockDetector {
         let crop_bgr = slot_bgr.crop(x_min, y_min, x_max + 1, y_max + 1);
         Some((crop_mask, crop_bgr))
     }
+}
+
+fn estimate_tray_edge_threshold(edge_map: &GrayF32Image) -> f32 {
+    let w = edge_map.width;
+    let h = edge_map.height;
+    if w < 6 || h < 6 {
+        return 32.0;
+    }
+
+    let top_h = ((h as f32 * 0.12) as usize).max(2).min(h - 1);
+    let bot_y = ((h as f32 * 0.88) as usize).max(1).min(h.saturating_sub(2));
+    let left_w = ((w as f32 * 0.05) as usize).max(2).min(w - 1);
+    let right_x = ((w as f32 * 0.95) as usize).max(1).min(w.saturating_sub(2));
+
+    let mut border_edges = Vec::new();
+    for y in 1..top_h {
+        for x in 1..(w - 1) {
+            border_edges.push(edge_map.get(x, y));
+        }
+    }
+    for y in bot_y..(h - 1) {
+        for x in 1..(w - 1) {
+            border_edges.push(edge_map.get(x, y));
+        }
+    }
+    for y in 1..(h - 1) {
+        for x in 1..left_w {
+            border_edges.push(edge_map.get(x, y));
+        }
+        for x in right_x..(w - 1) {
+            border_edges.push(edge_map.get(x, y));
+        }
+    }
+
+    let bg_edge_p95 = if border_edges.is_empty() {
+        8.0
+    } else {
+        percentile_f32(&mut border_edges, 95.0)
+    };
+    (bg_edge_p95 * 2.2 + 18.0).clamp(28.0, 90.0)
 }
 
 fn crop_gray_cols(img: &GrayF32Image, x0: usize, x1: usize) -> GrayF32Image {

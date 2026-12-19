@@ -595,6 +595,81 @@ pub fn morph_open(mask: &MaskImage, k_size: usize) -> MaskImage {
     morph_dilate_rect(&morph_erode_rect(mask, k_size), k_size)
 }
 
+/// 填充二值遮罩內部的封閉孔洞（從四週邊界進行 4-連通背景漫水，未觸及的 0 像素皆視為孔洞填滿）。
+pub fn fill_holes(mask: &MaskImage) -> MaskImage {
+    let w = mask.width;
+    let h = mask.height;
+    if w == 0 || h == 0 {
+        return mask.clone();
+    }
+
+    let mut exterior = vec![false; w * h];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+
+    for x in 0..w {
+        if mask.data[x] == 0 {
+            exterior[x] = true;
+            stack.push((x, 0));
+        }
+        let bot_idx = (h - 1) * w + x;
+        if h > 1 && mask.data[bot_idx] == 0 && !exterior[bot_idx] {
+            exterior[bot_idx] = true;
+            stack.push((x, h - 1));
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        let left_idx = y * w;
+        if mask.data[left_idx] == 0 && !exterior[left_idx] {
+            exterior[left_idx] = true;
+            stack.push((0, y));
+        }
+        let right_idx = y * w + (w - 1);
+        if w > 1 && mask.data[right_idx] == 0 && !exterior[right_idx] {
+            exterior[right_idx] = true;
+            stack.push((w - 1, y));
+        }
+    }
+
+    while let Some((cx, cy)) = stack.pop() {
+        if cx > 0 {
+            let nidx = cy * w + (cx - 1);
+            if mask.data[nidx] == 0 && !exterior[nidx] {
+                exterior[nidx] = true;
+                stack.push((cx - 1, cy));
+            }
+        }
+        if cx + 1 < w {
+            let nidx = cy * w + (cx + 1);
+            if mask.data[nidx] == 0 && !exterior[nidx] {
+                exterior[nidx] = true;
+                stack.push((cx + 1, cy));
+            }
+        }
+        if cy > 0 {
+            let nidx = (cy - 1) * w + cx;
+            if mask.data[nidx] == 0 && !exterior[nidx] {
+                exterior[nidx] = true;
+                stack.push((cx, cy - 1));
+            }
+        }
+        if cy + 1 < h {
+            let nidx = (cy + 1) * w + cx;
+            if mask.data[nidx] == 0 && !exterior[nidx] {
+                exterior[nidx] = true;
+                stack.push((cx, cy + 1));
+            }
+        }
+    }
+
+    let mut out = mask.clone();
+    for (dst, &is_ext) in out.data.iter_mut().zip(exterior.iter()) {
+        if !is_ext {
+            *dst = 255;
+        }
+    }
+    out
+}
+
 /// 8-連通分量標記，回傳 `(labels, areas)`；其中 label `0` 代表背景。
 pub fn connected_components_8(mask: &MaskImage) -> (Vec<u32>, Vec<usize>) {
     let w = mask.width;

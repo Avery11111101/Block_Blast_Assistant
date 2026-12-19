@@ -137,7 +137,7 @@ fn estimate_tray_background(tray_bgr: &BgrImage) -> ([f32; 3], f32) {
     } else {
         percentile_f32(&mut bg_dists, 92.0)
     };
-    let tray_threshold = (tray_noise * 2.2 + 9.0).clamp(20.0, 42.0);
+    let tray_threshold = (tray_noise * 2.2 + 7.5).clamp(13.0, 40.0);
     (tray_bg_lab, tray_threshold)
 }
 
