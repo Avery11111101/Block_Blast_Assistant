@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+profiles/*.json
+README.AI.md
+.pytest_cache/
