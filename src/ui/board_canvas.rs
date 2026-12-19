@@ -83,7 +83,7 @@ pub fn draw_board_canvas(
                 GRID_LINE
             };
             painter.rect_filled(cr, Rounding::same(3.0), fill);
-            painter.rect_stroke(cr, Rounding::same(3.0), Stroke::new(1.5, outline));
+            painter.rect_stroke(cr, Rounding::same(3.0), Stroke::new(1.5_f32, outline));
 
             if show_conf {
                 if let Some(det) = detection {
@@ -91,7 +91,7 @@ pub fn draw_board_canvas(
                         painter.rect_stroke(
                             cr.shrink(2.0),
                             Rounding::same(2.0),
-                            Stroke::new(2.0, LOW_CONF_BORDER),
+                            Stroke::new(2.0_f32, LOW_CONF_BORDER),
                         );
                     }
                 }
@@ -153,8 +153,8 @@ fn draw_overview(
                 let semi_fill =
                     Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), 165);
                 painter.rect_filled(inner, Rounding::same(3.0), semi_fill);
-                painter.rect_stroke(inner, Rounding::same(3.0), Stroke::new(2.5, border));
-
+                painter.rect_stroke(inner, Rounding::same(3.0), Stroke::new(2.5_f32, border));
+                
                 let label: String = owners
                     .iter()
                     .map(|i| (i + 1).to_string())
@@ -170,7 +170,7 @@ fn draw_overview(
             } else {
                 let inner = cr.shrink(3.0);
                 painter.rect_filled(inner, Rounding::same(3.0), fill);
-                painter.rect_stroke(inner, Rounding::same(3.0), Stroke::new(2.5, border));
+                painter.rect_stroke(inner, Rounding::same(3.0), Stroke::new(2.5_f32, border));
                 painter.text(
                     cr.center(),
                     Align2::CENTER_CENTER,
@@ -198,14 +198,14 @@ fn draw_single_step(
         let right_rc = cell_rect(r, 7);
         let band = Rect::from_min_max(left_rc.min, right_rc.max).shrink(1.0);
         painter.rect_filled(band, Rounding::same(3.0), CLEAR_FILL);
-        painter.rect_stroke(band, Rounding::same(3.0), Stroke::new(2.5, CLEAR_HIGHLIGHT));
+        painter.rect_stroke(band, Rounding::same(3.0), Stroke::new(2.5_f32, CLEAR_HIGHLIGHT));
     }
     for &c in &step.cleared_cols {
         let top_rc = cell_rect(0, c);
         let bot_rc = cell_rect(7, c);
         let band = Rect::from_min_max(top_rc.min, bot_rc.max).shrink(1.0);
         painter.rect_filled(band, Rounding::same(3.0), CLEAR_FILL);
-        painter.rect_stroke(band, Rounding::same(3.0), Stroke::new(2.5, CLEAR_HIGHLIGHT));
+        painter.rect_stroke(band, Rounding::same(3.0), Stroke::new(2.5_f32, CLEAR_HIGHLIGHT));
     }
 
     // 本步目標方塊
@@ -213,7 +213,7 @@ fn draw_single_step(
         let cr = cell_rect(r, c);
         let inner = cr.shrink(3.0);
         painter.rect_filled(inner, Rounding::same(3.0), fill);
-        painter.rect_stroke(inner, Rounding::same(3.0), Stroke::new(3.0, border));
+        painter.rect_stroke(inner, Rounding::same(3.0), Stroke::new(3.0_f32, border));
         painter.text(
             cr.center(),
             Align2::CENTER_CENTER,

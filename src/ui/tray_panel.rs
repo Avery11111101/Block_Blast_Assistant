@@ -83,7 +83,7 @@ pub fn draw_tray_panel(
             egui::Frame::none()
                 .fill(BG_CARD)
                 .rounding(Rounding::same(6.0))
-                .stroke(Stroke::new(1.2, border))
+                .stroke(Stroke::new(1.2_f32, border))
                 .inner_margin(egui::Margin::same(6.0))
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
@@ -116,7 +116,7 @@ pub fn draw_tray_panel(
                                 painter.rect_stroke(
                                     cr,
                                     Rounding::same(2.0),
-                                    Stroke::new(1.5, border),
+                                    Stroke::new(1.5_f32, border),
                                 );
                             }
                         } else {
@@ -192,7 +192,7 @@ pub fn draw_shape_editor_window(
                                 cr,
                                 Rounding::same(3.0),
                                 Stroke::new(
-                                    1.5,
+                                    1.5_f32,
                                     if filled {
                                         Color32::from_rgb(125, 211, 252)
                                     } else {
