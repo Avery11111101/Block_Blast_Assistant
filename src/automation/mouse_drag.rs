@@ -228,10 +228,11 @@ pub fn execute_plan_drag_with_debug(
             did_focus_click = true;
         }
 
+        let slot_idx = step.slot_index.clamp(0, 2) as usize;
         let pre_snap = if verify_capture {
             capturer.capture_game_pair(profile, 1).ok().map(|(b, t)| {
-                let det = detector.detect(&b, Some(profile.colors));
-                let energy = compute_tray_slot_energy(&t, step.slot_index);
+                let det = detector.detect(&b, &profile.colors);
+                let energy = compute_tray_slot_energy(&t, slot_idx);
                 (det, energy)
             })
         } else {
@@ -288,7 +289,7 @@ pub fn execute_plan_drag_with_debug(
             post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, last_x, last_y);
             step_records.push(DragStepDebugRecord {
                 step_index: idx,
-                slot_index: step.slot_index,
+                slot_index: slot_idx,
                 shape_name: step.shape.name.clone(),
                 target_row: step.row,
                 target_col: step.col,
@@ -329,8 +330,8 @@ pub fn execute_plan_drag_with_debug(
                 if let (Some((pre_det, pre_energy)), Ok((post_b, post_t))) =
                     (&pre_snap, capturer.capture_game_pair(profile, 1))
                 {
-                    let post_det = detector.detect(&post_b, Some(profile.colors));
-                    let post_energy = compute_tray_slot_energy(&post_t, step.slot_index);
+                    let post_det = detector.detect(&post_b, &profile.colors);
+                    let post_energy = compute_tray_slot_energy(&post_t, slot_idx);
                     let emptied = *pre_energy > 0.03 && post_energy < (*pre_energy * 0.45);
                     let (added, dr, dc) =
                         analyze_board_delta(pre_det, &post_det, step.row, step.col, &step.shape);
@@ -351,7 +352,7 @@ pub fn execute_plan_drag_with_debug(
 
         step_records.push(DragStepDebugRecord {
             step_index: idx,
-            slot_index: step.slot_index,
+            slot_index: slot_idx,
             shape_name: step.shape.name.clone(),
             target_row: step.row,
             target_col: step.col,

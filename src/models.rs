@@ -214,6 +214,10 @@ impl BoardDetection {
             confidences: [[1.0; 8]; 8],
         }
     }
+
+    pub fn occupied_count(&self) -> usize {
+        self.to_bitboard().count_ones() as usize
+    }
 }
 
 /// 單一步驟的放置指引與消除預覽。
