@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://avery11111101.github.io/Block_Blast_Assistant/sitemap.xml

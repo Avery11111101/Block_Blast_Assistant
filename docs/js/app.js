@@ -37,6 +37,8 @@ const state = {
 
 const els = {
   fileInput: document.getElementById('image-file-input'),
+  selectImageBtn: document.getElementById('select-image-btn'),
+  stageUploadBtn: document.getElementById('stage-upload-btn'),
   pasteHintBtn: document.getElementById('paste-hint-btn'),
   autoDetectBtn: document.getElementById('auto-detect-btn'),
   modeBoardBtn: document.getElementById('mode-board-btn'),
@@ -133,6 +135,7 @@ function setCalibMode(mode) {
   state.activeCalibMode = state.activeCalibMode === mode ? null : mode;
   els.modeBoardBtn.setAttribute('aria-pressed', String(state.activeCalibMode === 'board'));
   els.modeTrayBtn.setAttribute('aria-pressed', String(state.activeCalibMode === 'tray'));
+  els.sourceCanvas.classList.toggle('calibrating', Boolean(state.activeCalibMode));
   if (state.activeCalibMode === 'board') {
     els.calibStatus.textContent = '請在圖片上拖曳框選 8×8 棋盤範圍';
   } else if (state.activeCalibMode === 'tray') {
@@ -545,14 +548,54 @@ function getCanvasPoint(evt) {
   };
 }
 
+async function pasteFromClipboard() {
+  if (navigator.clipboard && typeof navigator.clipboard.read === 'function') {
+    try {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        const imageType = item.types.find((t) => t.startsWith('image/'));
+        if (imageType) {
+          const blob = await item.getType(imageType);
+          loadImageFile(blob);
+          return;
+        }
+      }
+      setStatus('剪貼簿中沒有圖片，請先截圖後再按貼上或直接 Ctrl+V。');
+      return;
+    } catch {
+      // 權限被拒或瀏覽器限制時，回退提示快捷鍵貼上
+    }
+  }
+  setStatus('請直接按 Ctrl+V（或 Cmd+V）貼上剪貼簿中的遊戲截圖。');
+}
+
 function wireEvents() {
+  const triggerFilePicker = () => {
+    els.fileInput.click();
+  };
+
+  els.selectImageBtn?.addEventListener('click', triggerFilePicker);
+  els.stageUploadBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    triggerFilePicker();
+  });
+
+  els.emptyHint.addEventListener('click', triggerFilePicker);
+  els.dropZone.addEventListener('keydown', (e) => {
+    if (!state.image && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      triggerFilePicker();
+    }
+  });
+
   els.fileInput.addEventListener('change', (e) => {
     const file = e.target.files?.[0];
     if (file) loadImageFile(file);
+    e.target.value = '';
   });
 
   els.pasteHintBtn.addEventListener('click', () => {
-    setStatus('請直接按 Ctrl+V（或 Cmd+V）貼上剪貼簿中的遊戲截圖。');
+    void pasteFromClipboard();
   });
 
   window.addEventListener('paste', (e) => {

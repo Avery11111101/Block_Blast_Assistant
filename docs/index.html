@@ -4,8 +4,73 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>Block Blast Assistant | 8×8 方塊消除圖片辨識與高分求解</title>
+  <meta name="theme-color" content="#0047ab">
+  <title>Block Blast Assistant | 8×8 方塊消除圖片辨識與高分求解器</title>
+  <meta
+    name="description"
+    content="免費純前端 Block Blast 8×8 方塊消除圖片辨識與高分求解器。上傳、拖放或 Ctrl+V 貼上遊戲截圖，透過 CIE LAB 抗模糊辨識與 64-bit Bitboard 演算法，即時算出三塊連消最佳放置順序，免安裝且不回傳任何圖片。"
+  >
+  <meta
+    name="keywords"
+    content="Block Blast, Block Blast Solver, Block Blast Assistant, 方塊消除求解器, 8x8 方塊消除, 俄羅斯方塊求解, 圖片辨識, Bitboard, 連消攻略, 高分技巧"
+  >
+  <meta name="author" content="Avery">
+  <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">
+  <link rel="canonical" href="https://avery11111101.github.io/Block_Blast_Assistant/">
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230047ab'/%3E%3Crect x='4' y='4' width='10' height='10' fill='%23ffffff'/%3E%3Crect x='18' y='4' width='10' height='10' fill='%23eab308'/%3E%3Crect x='4' y='18' width='10' height='10' fill='%23d94e1f'/%3E%3Crect x='18' y='18' width='10' height='10' fill='%23ffffff'/%3E%3C/svg%3E"
+  >
+
+  <!-- Open Graph / 社群分享中繼資料 -->
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_TW">
+  <meta property="og:site_name" content="Block Blast Assistant">
+  <meta property="og:title" content="Block Blast Assistant | 8×8 方塊消除圖片辨識與高分求解器">
+  <meta
+    property="og:description"
+    content="上傳或貼上 Block Blast 遊戲截圖，純前端本機執行 CIE LAB 辨識與 64-bit Bitboard 連消最佳路徑計算。"
+  >
+  <meta property="og:url" content="https://avery11111101.github.io/Block_Blast_Assistant/">
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="Block Blast Assistant | 8×8 方塊消除圖片辨識與高分求解器">
+  <meta
+    name="twitter:description"
+    content="純前端 8×8 方塊消除截圖辨識與高分求解器，支援拖放上傳與 Ctrl+V 貼上，計算三塊連消最佳擺放順序。"
+  >
+
   <link rel="stylesheet" href="./css/styles.css">
+
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "WebApplication",
+      "name": "Block Blast Assistant",
+      "alternateName": "Block Blast 8×8 方塊消除圖片辨識與高分求解器",
+      "url": "https://avery11111101.github.io/Block_Blast_Assistant/",
+      "description": "純前端執行的 Block Blast 8×8 方塊消除遊戲輔助求解器，支援遊戲截圖上傳、抗模糊 CIE LAB 棋盤與方塊辨識、手動修正及 64-bit Bitboard 連消最佳路徑規劃。",
+      "applicationCategory": "GameApplication",
+      "operatingSystem": "Any",
+      "browserRequirements": "Requires JavaScript and HTML5 Canvas",
+      "inLanguage": "zh-Hant",
+      "isAccessibleForFree": true,
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "TWD"
+      },
+      "featureList": [
+        "遊戲截圖點擊上傳、拖放上傳與剪貼簿貼上",
+        "CIE LAB 抗模糊 8×8 棋盤與下方三槽位方塊自動辨識",
+        "64-bit Bitboard 連消 Combo 優先最佳擺放順序求解",
+        "棋盤格點擊手動修正與 5×5 方塊編輯器",
+        "純瀏覽器本機運算，不上傳圖片至伺服器"
+      ]
+    }
+  </script>
 </head>
 <body>
   <a href="#main-title" class="skip-link visually-hidden">跳至主要內容</a>
@@ -26,12 +91,13 @@
       <div class="pane-header">
         <h2 id="source-heading">1. 截圖上傳與區域框選</h2>
         <div class="toolbar-row">
-          <label for="image-file-input" class="btn btn-primary">選擇圖片</label>
+          <button type="button" id="select-image-btn" class="btn btn-primary">選擇圖片</button>
           <input
             id="image-file-input"
             type="file"
             accept="image/*"
             class="visually-hidden"
+            tabindex="-1"
           >
           <button type="button" id="paste-hint-btn" class="btn">貼上截圖 (Ctrl+V)</button>
           <button type="button" id="auto-detect-btn" class="btn btn-accent" disabled>
@@ -68,8 +134,9 @@
       >
         <canvas id="source-canvas" class="source-canvas"></canvas>
         <div id="empty-stage-hint" class="empty-stage-hint">
-          <p class="hint-title">拖放遊戲截圖至此、點擊「選擇圖片」，或直接 Ctrl+V 貼上</p>
+          <p class="hint-title">點擊此處或拖放遊戲截圖至此，也可直接 Ctrl+V 貼上</p>
           <p class="hint-sub">支援手機截圖與模擬器畫面；上傳後可直接拖曳框選「棋盤」與「下方三塊區域」。</p>
+          <button type="button" id="stage-upload-btn" class="btn btn-primary">選擇截圖檔案</button>
         </div>
       </div>
 
@@ -176,6 +243,29 @@
       </section>
     </section>
   </main>
+
+  <section class="seo-guide" aria-labelledby="guide-heading">
+    <div class="seo-guide-inner">
+      <h2 id="guide-heading">關於 Block Blast Assistant（8×8 方塊消除求解器）</h2>
+      <p>
+        Block Blast Assistant 是專為 8×8 方塊消除遊戲設計的純前端線上輔助工具，結合抗模糊影像辨識與 64-bit Bitboard 搜尋演算法，協助玩家在每回合三塊方塊中找出最高 Combo 連消與最佳存活空間的放置順序。
+      </p>
+      <div class="seo-faq-list">
+        <details name="seo-faq">
+          <summary>如何使用截圖辨識與高分求解？</summary>
+          <p>點擊「選擇圖片」、點擊中間上傳框、拖放 PNG/JPG/WebP 遊戲截圖，或直接使用 Ctrl+V（或「貼上截圖」按鈕）貼上畫面。若預設框選範圍略有偏差，可點擊「框選 8×8 棋盤」或「框選下方三槽位」拖曳對齊後自動重算。</p>
+        </details>
+        <details name="seo-faq">
+          <summary>辨識若有誤差該如何手動微調？</summary>
+          <p>右側 8×8 棋盤可直接點擊任何格子切換占用狀態，下方三個槽位也可點擊開啟 5×5 方塊編輯器或快選標準方塊形狀，修改後系統會立即重新計算最佳 1→2→3 放置路徑。</p>
+        </details>
+        <details name="seo-faq">
+          <summary>上傳的遊戲截圖會傳送到伺服器嗎？</summary>
+          <p>不會。所有 CIE LAB 色彩校準、方塊形狀比對與 Bitboard 最佳路徑搜尋都在您的瀏覽器本機端完成，確保隱私與即時反應速度。</p>
+        </details>
+      </div>
+    </div>
+  </section>
 
   <footer class="site-footer">
     <p>所有影像辨識與 Bitboard 運算皆於瀏覽器本機執行，不會上傳任何圖片至伺服器。</p>
