@@ -1027,7 +1027,7 @@ impl AssistantApp {
                     painter.rect_stroke(
                         banner_rect,
                         Rounding::same(8.0),
-                        Stroke::new(1.5, Color32::from_rgb(56, 189, 248)),
+                        Stroke::new(1.5_f32, Color32::from_rgb(56, 189, 248)),
                     );
                     painter.text(
                         banner_rect.center(),
@@ -1047,7 +1047,7 @@ impl AssistantApp {
                         painter.rect_stroke(
                             sel,
                             Rounding::ZERO,
-                            Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+                            Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)),
                         );
                     }
                 });
