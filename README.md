@@ -55,6 +55,13 @@ cargo run --release
 - 支援在圖片上拖曳框選「8×8 棋盤」與「下方三個待放方塊區」，並保留點擊棋盤／5×5 編輯器手動修正功能。
 - 若自行 Fork 本倉庫，啟用 GitHub Pages（來源選擇 `GitHub Actions` 或 `main` 分支的 `/docs` 目錄）即可部署自己的版本。
 
+#### 📸 網頁版畫面預覽
+
+| 1. 截圖上傳與區域框選 | 2. 最佳放置指引與 Combo 評分 | 3. 5×5 手動編輯與形狀快選 |
+| :---: | :---: | :---: |
+| <img src="assets/screenshots/web-upload-calibration.png" alt="截圖上傳與區域框選" width="240"> | <img src="assets/screenshots/web-solver-result.png" alt="最佳放置指引與 Combo 評分" width="240"> | <img src="assets/screenshots/web-slot-editor.png" alt="5×5 手動編輯與形狀快選" width="240"> |
+| 上傳或貼上截圖後框選棋盤與三槽位 | 顯示 `1→2→3` 放置順序、預計消除與耗時 | 點擊槽位即可繪製或快選標準形狀重算 |
+
 ## 🚀 快速上手
 
 1. 開啟手機鏡像視窗（如 `scrcpy` 或模擬器）並執行 `block-blast-assistant.exe`。
@@ -66,6 +73,7 @@ cargo run --release
 
 ```text
 ├── .github/workflows/          # GitHub Actions 自動建置與發佈流程
+├── assets/screenshots/         # README 畫面預覽截圖
 ├── docs/                       # GitHub Pages 純前端網頁版（HTML/CSS/ES Modules）
 ├── Cargo.toml                  # Rust 專案與相依設定
 ├── src/
