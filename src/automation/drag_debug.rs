@@ -13,12 +13,12 @@ use crate::vision::img::BgrImage;
 
 /// 預設拖曳訓練 Debug Log 路徑（JSONL 格式，每行一筆執行紀錄）。
 pub fn default_drag_log_path() -> PathBuf {
-    PathBuf::from("profiles").join("drag_debug_log.jsonl")
+    crate::config::profile_store::app_profiles_dir().join("drag_debug_log.jsonl")
 }
 
 /// 預設可讀 Debug 報告輸出路徑（方便直接傳給開發者分析）。
 pub fn default_drag_report_path() -> PathBuf {
-    PathBuf::from("profiles").join("drag_debug_report.txt")
+    crate::config::profile_store::writable_export_dir().join("drag_debug_report.txt")
 }
 
 /// 使用者手動回饋標記（供後續自動訓練與參數收斂使用）。
@@ -289,18 +289,8 @@ pub fn update_session_tag(
     fs::write(&target, body).map_err(|e| format!("更新 Debug Log 失敗：{e}"))
 }
 
-/// 匯出人類可讀 + 完整 JSON 的 Debug 報告檔案，方便直接貼給開發者分析。
-pub fn export_human_readable_report(
-    sessions: &[DragSessionDebugRecord],
-    out_path: Option<&Path>,
-) -> Result<PathBuf, String> {
-    let target = out_path
-        .map(PathBuf::from)
-        .unwrap_or_else(default_drag_report_path);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("建立報告目錄失敗：{e}"))?;
-    }
-
+/// 格式化人類可讀 + 完整 JSON 的 Debug 報告內容（亦可用於剪貼簿一鍵複製）。
+pub fn format_human_readable_report(sessions: &[DragSessionDebugRecord]) -> String {
     let mut out = String::new();
     out.push_str("=== Block Blast 自動拖曳訓練 Debug 報告 ===\n");
     out.push_str(&format!("匯出時間 (ms)：{}\n", now_millis()));
@@ -386,9 +376,40 @@ pub fn export_human_readable_report(
             out.push('\n');
         }
     }
+    out
+}
 
-    fs::write(&target, out).map_err(|e| format!("寫入 Debug 報告失敗：{e}"))?;
-    Ok(target)
+fn write_report_to_path(target: &Path, content: &str) -> Result<PathBuf, String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("建立報告目錄失敗：{e}"))?;
+    }
+    fs::write(target, content).map_err(|e| format!("寫入 Debug 報告失敗：{e}"))?;
+    Ok(target.to_path_buf())
+}
+
+/// 匯出人類可讀 + 完整 JSON 的 Debug 報告檔案，方便直接貼給開發者分析。
+pub fn export_human_readable_report(
+    sessions: &[DragSessionDebugRecord],
+    out_path: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let out = format_human_readable_report(sessions);
+    if let Some(explicit) = out_path {
+        return write_report_to_path(explicit, &out);
+    }
+
+    let candidates = [
+        default_drag_report_path(),
+        crate::config::profile_store::app_profiles_dir().join("drag_debug_report.txt"),
+        std::env::temp_dir().join("block_blast_drag_debug_report.txt"),
+    ];
+    let mut last_err = String::new();
+    for candidate in &candidates {
+        match write_report_to_path(candidate, &out) {
+            Ok(path) => return Ok(path),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
 }
 
 /// 初步自動訓練建議器：根據歷史拖曳偏差與標記，推算下一組建議參數（未來自動訓練核心）。

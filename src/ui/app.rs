@@ -9,9 +9,20 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Rounding, Stroke, Vec2};
 
 #[cfg(target_os = "macos")]
-use crate::automation::drag_debug::{export_human_readable_report, update_session_tag};
+use crate::automation::drag_debug::{
+    export_human_readable_report, format_human_readable_report, update_session_tag,
+};
 use crate::automation::drag_debug::{
     append_drag_session, load_recent_drag_sessions, DragSessionDebugRecord,
+};
+#[cfg(target_os = "macos")]
+use crate::automation::manual_trainer::{
+    pick_training_target, spawn_manual_drag_watcher, summarize_training_samples, ManualDragSample,
+    ManualTrainEvent, ManualTrainingTarget,
+};
+#[cfg(not(target_os = "macos"))]
+use crate::automation::manual_trainer::{
+    ManualDragSample, ManualTrainEvent, ManualTrainingTarget,
 };
 use crate::automation::mouse_drag::{execute_plan_drag_with_debug, AutoDragConfig};
 #[cfg(target_os = "macos")]
@@ -30,7 +41,10 @@ use crate::models::{
 use crate::solver::search::BlockBlastSolver;
 use crate::ui::board_canvas::draw_board_canvas;
 #[cfg(target_os = "macos")]
-use crate::ui::drag_debug_panel::{draw_drag_debug_panel, DragDebugAction};
+#[cfg(target_os = "macos")]
+use crate::ui::drag_debug_panel::{
+    draw_drag_debug_panel, DragDebugAction, ManualTrainingView,
+};
 use crate::ui::fonts::configure_chinese_fonts;
 use crate::ui::hotkey_listener::{start_hotkey_listener, HotkeyEvent};
 #[cfg(target_os = "macos")]
@@ -79,6 +93,8 @@ enum UiMessage {
         error: Option<String>,
         debug_record: Option<DragSessionDebugRecord>,
     },
+    #[allow(dead_code)]
+    ManualTrainEvent(ManualTrainEvent),
 }
 
 /// 8×8 方塊消除獨立輔助視窗應用程式。
@@ -105,6 +121,18 @@ pub struct AssistantApp {
     drag_sessions: Vec<DragSessionDebugRecord>,
     #[allow(dead_code)]
     last_export_path: Option<String>,
+    #[allow(dead_code)]
+    manual_training_active: bool,
+    #[allow(dead_code)]
+    manual_training_target_count: usize,
+    #[allow(dead_code)]
+    manual_training_samples: Vec<ManualDragSample>,
+    #[allow(dead_code)]
+    manual_training_target: Option<ManualTrainingTarget>,
+    #[allow(dead_code)]
+    manual_training_hint: Option<String>,
+    #[allow(dead_code)]
+    manual_training_cancel: Arc<AtomicBool>,
     selected_window: String,
     window_titles: Vec<String>,
     status_text: String,
@@ -234,6 +262,12 @@ impl AssistantApp {
             drag_pre_focus_click: true,
             drag_sessions: load_recent_drag_sessions(12, None),
             last_export_path: None,
+            manual_training_active: false,
+            manual_training_target_count: 3,
+            manual_training_samples: Vec::new(),
+            manual_training_target: None,
+            manual_training_hint: None,
+            manual_training_cancel: Arc::new(AtomicBool::new(false)),
             selected_window,
             window_titles: Vec::new(),
             status_text,
@@ -495,6 +529,109 @@ impl AssistantApp {
         });
     }
 
+    #[cfg(target_os = "macos")]
+    fn start_manual_training(&mut self, ctx: &egui::Context) {
+        self.manual_training_cancel.store(true, Ordering::Release);
+        self.manual_training_active = true;
+        self.manual_training_samples.clear();
+        self.manual_training_target = None;
+        self.manual_training_hint =
+            Some("請直接用滑鼠把指定槽位方塊拖到棋盤粉紅「目標」格後放開".to_string());
+        self.arm_next_manual_training_step(ctx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn arm_next_manual_training_step(&mut self, ctx: &egui::Context) {
+        let (Some(profile), Some(detection)) = (self.profile.clone(), self.detection.clone()) else {
+            self.cancel_manual_training("缺少校準設定或棋盤辨識結果，無法進行訓練");
+            return;
+        };
+
+        let capturer = ScreenCapturer::new();
+        let (board_reg, tray_reg) = capturer.resolve_regions(&profile);
+        let preferred = self.manual_training_samples.last().map(|s| s.slot_index);
+        let Some(target) = pick_training_target(
+            &detection,
+            &self.tray_shapes,
+            board_reg,
+            tray_reg,
+            preferred,
+        ) else {
+            self.manual_training_target = None;
+            self.manual_training_hint =
+                Some("目前槽位無可用方塊，請按 F8 或等待新方塊出現後自動接續".to_string());
+            return;
+        };
+
+        self.status_text = format!(
+            "🎓 訓練 {}/{}：請將槽位 {} ({}) 拖到棋盤 ({}, {})",
+            self.manual_training_samples.len() + 1,
+            self.manual_training_target_count,
+            target.slot_index + 1,
+            target.shape.name,
+            target.target_row + 1,
+            target.target_col + 1
+        );
+        self.manual_training_target = Some(target.clone());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.manual_training_cancel = Arc::clone(&cancel);
+        let tx = self.ui_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        spawn_manual_drag_watcher(
+            profile,
+            target,
+            detection,
+            cancel,
+            Box::new(move |event| {
+                let _ = tx.send(UiMessage::ManualTrainEvent(event));
+                repaint_ctx.request_repaint();
+            }),
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn cancel_manual_training(&mut self, msg: &str) {
+        self.manual_training_cancel.store(true, Ordering::Release);
+        self.manual_training_active = false;
+        self.manual_training_target = None;
+        self.manual_training_hint = None;
+        self.status_text = msg.to_string();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn finish_manual_training(&mut self) {
+        self.manual_training_cancel.store(true, Ordering::Release);
+        self.manual_training_active = false;
+        self.manual_training_target = None;
+
+        let cur_cfg = AutoDragConfig {
+            hold_ms: self.drag_hold_ms,
+            duration_ms: self.drag_duration_ms,
+            offset_cells_y: self.drag_offset_cells_y,
+            pre_focus_click: self.drag_pre_focus_click,
+            ..AutoDragConfig::default()
+        };
+        if let Some((next, summary)) =
+            summarize_training_samples(&self.manual_training_samples, cur_cfg)
+        {
+            self.drag_hold_ms = next.hold_ms;
+            self.drag_duration_ms = next.duration_ms;
+            self.drag_offset_cells_y = next.offset_cells_y;
+            if let Some(ref mut p) = self.profile {
+                p.drag_hold_ms = next.hold_ms;
+                p.drag_duration_ms = next.duration_ms;
+                p.drag_offset_cells_y = next.offset_cells_y;
+                self.pending_profile_save_at = Some(Instant::now() + Duration::from_millis(150));
+            }
+            self.manual_training_hint = None;
+            self.status_text = format!("🎉 {summary}");
+        } else {
+            self.status_text = "尚無有效訓練樣本".to_string();
+        }
+    }
+
     fn recompute_from_current_state(&mut self) {
         let det = self
             .detection
@@ -554,11 +691,53 @@ impl AssistantApp {
                     self.tray_shapes = tray_shapes;
                     self.plan = plan;
                     self.update_status_from_plan();
-                    if self.auto_play_enabled
+                    if self.manual_training_active && self.manual_training_target.is_none() {
+                        #[cfg(target_os = "macos")]
+                        self.arm_next_manual_training_step(ctx);
+                    } else if self.auto_play_enabled
                         && has_plan
+                        && !self.manual_training_active
                         && !self.auto_play_running.load(Ordering::Acquire)
                     {
                         self.trigger_auto_drag(ctx, false);
+                    }
+                }
+                #[allow(unused_variables)]
+                UiMessage::ManualTrainEvent(ev) => {
+                    #[cfg(target_os = "macos")]
+                    match ev {
+                        ManualTrainEvent::SampleRecorded(sample) => {
+                            if self.manual_training_active {
+                                self.manual_training_hint = Some(format!(
+                                    "✅ 已記錄第 {} 次：offset_y={:+.2} 格, hold={}ms, drag={}ms",
+                                    self.manual_training_samples.len() + 1,
+                                    sample.offset_cells_y,
+                                    sample.hold_ms,
+                                    sample.duration_ms
+                                ));
+                                self.manual_training_samples.push(sample);
+                                self.manual_training_target = None;
+                                if self.manual_training_samples.len()
+                                    >= self.manual_training_target_count
+                                {
+                                    self.finish_manual_training();
+                                } else {
+                                    self.status_text = format!(
+                                        "🎓 已完成 {}/{} 次人工拖曳訓練，正在辨識下一題...",
+                                        self.manual_training_samples.len(),
+                                        self.manual_training_target_count
+                                    );
+                                    self.trigger_manual_capture(ctx);
+                                }
+                            }
+                        }
+                        ManualTrainEvent::RetryNeeded(msg) => {
+                            if self.manual_training_active {
+                                self.manual_training_hint = Some(format!("⚠️ {msg}"));
+                                self.status_text = format!("⚠️ {msg}");
+                                self.arm_next_manual_training_step(ctx);
+                            }
+                        }
                     }
                 }
                 UiMessage::AutoDragDone {
@@ -1043,17 +1222,37 @@ impl eframe::App for AssistantApp {
                                 pre_focus_click: self.drag_pre_focus_click,
                                 ..AutoDragConfig::default()
                             };
+                            let can_train_manual = self.profile.is_some()
+                                && self.detection.is_some()
+                                && self.tray_shapes.iter().any(|s| s.as_ref().is_some_and(|x| x.size() > 0));
                             match draw_drag_debug_panel(
                                 ui,
                                 &mut self.drag_debug_enabled,
                                 &mut self.drag_pre_focus_click,
                                 self.plan.is_some() && self.profile.is_some(),
+                                can_train_manual,
                                 is_dragging,
                                 &self.drag_sessions,
                                 cur_cfg,
                                 self.last_export_path.as_deref(),
+                                ManualTrainingView {
+                                    active: self.manual_training_active,
+                                    target_count: self.manual_training_target_count,
+                                    samples: &self.manual_training_samples,
+                                    current_target: self.manual_training_target.as_ref(),
+                                    hint: self.manual_training_hint.as_deref(),
+                                },
                             ) {
                                 DragDebugAction::None => {}
+                                DragDebugAction::StartManualTraining => {
+                                    self.start_manual_training(ctx);
+                                }
+                                DragDebugAction::CancelManualTraining => {
+                                    self.cancel_manual_training("已取消人工拖曳訓練");
+                                }
+                                DragDebugAction::ApplyManualTraining => {
+                                    self.finish_manual_training();
+                                }
                                 DragDebugAction::RunSingleStepTest => {
                                     self.trigger_auto_drag(ctx, true);
                                 }
@@ -1068,6 +1267,20 @@ impl eframe::App for AssistantApp {
                                         Err(err) => {
                                             self.status_text = format!("匯出報告失敗：{err}");
                                         }
+                                    }
+                                }
+                                DragDebugAction::CopyReport => {
+                                    let text = format_human_readable_report(&self.drag_sessions);
+                                    ctx.copy_text(text);
+                                    self.status_text =
+                                        "📋 已將完整 Debug 報告複製到剪貼簿，可直接貼上！".to_string();
+                                }
+                                DragDebugAction::RevealExportPath => {
+                                    if let Some(ref p) = self.last_export_path {
+                                        let _ = std::process::Command::new("open")
+                                            .arg("-R")
+                                            .arg(p)
+                                            .spawn();
                                     }
                                 }
                                 DragDebugAction::TagSession { session_id, tag } => {
@@ -1187,6 +1400,10 @@ impl eframe::App for AssistantApp {
 
                 // 3. 互動式 8×8 棋盤畫布
                 let mut toggled_cell = None;
+                let training_overlay = self
+                    .manual_training_target
+                    .as_ref()
+                    .map(|t| (t.target_row, t.target_col, &t.shape));
                 ui.vertical_centered(|ui| {
                     toggled_cell = draw_board_canvas(
                         ui,
@@ -1194,6 +1411,7 @@ impl eframe::App for AssistantApp {
                         self.plan.as_ref(),
                         self.view_mode,
                         44.0,
+                        training_overlay,
                     );
                 });
                 if let Some((r, c)) = toggled_cell {

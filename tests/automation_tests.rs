@@ -2,6 +2,9 @@ use block_blast_assistant::automation::drag_debug::{
     analyze_board_delta, suggest_calibrated_config, AutoDragConfigSnapshot, DragOutcomeTag,
     DragSessionDebugRecord, DragStepDebugRecord,
 };
+use block_blast_assistant::automation::manual_trainer::{
+    compute_sample_from_release, pick_training_target, summarize_training_samples,
+};
 use block_blast_assistant::automation::mouse_drag::{compute_drag_points, AutoDragConfig};
 use block_blast_assistant::models::{BlockShape, BoardDetection, PlacementStep, Region};
 
@@ -103,4 +106,57 @@ fn test_analyze_board_delta_and_suggest_config() {
     assert!(suggested.is_some());
     let (next_cfg, _) = suggested.unwrap();
     assert!(next_cfg.offset_cells_y > cfg.offset_cells_y);
+}
+
+#[test]
+fn test_manual_training_pick_measure_and_summarize() {
+    let board = Region::new(100, 100, 320, 320); // cell_h = 40.0
+    let tray = Region::new(100, 460, 320, 100);
+    let pre = BoardDetection::empty();
+    let shape = BlockShape::new("2x2", vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+    let tray_shapes = [Some(shape), None, None];
+
+    let target = pick_training_target(&pre, &tray_shapes, board, tray, None)
+        .expect("should pick a training target");
+    assert_eq!(target.slot_index, 0);
+
+    // 模擬使用者拖曳並把方塊實際放在 row=2, col=3（中心 y = 100 + (2 + 1.0)*40 = 220），
+    // 而使用者放開滑鼠的 y 座標在 292（在方塊中心下方 72px = 1.8 格）
+    let mut post = BoardDetection::empty();
+    post.grid[2][3] = true;
+    post.grid[2][4] = true;
+    post.grid[3][3] = true;
+    post.grid[3][4] = true;
+
+    let sample1 = compute_sample_from_release(
+        &target,
+        &pre,
+        &post,
+        Some(true),
+        (150.0, 510.0),
+        (260.0, 292.0),
+        180,
+        280,
+    )
+    .expect("sample1 should succeed");
+    assert!(sample1.used_actual_cells);
+    assert!((sample1.offset_cells_y - (-1.8)).abs() < 1e-4);
+
+    let mut sample2 = sample1.clone();
+    sample2.offset_cells_y = -2.0;
+    sample2.hold_ms = 200;
+    sample2.duration_ms = 300;
+
+    let mut sample3 = sample1.clone();
+    sample3.offset_cells_y = -1.9;
+    sample3.hold_ms = 190;
+    sample3.duration_ms = 290;
+
+    let (calibrated, summary) =
+        summarize_training_samples(&[sample1, sample2, sample3], AutoDragConfig::default())
+            .expect("should summarize samples");
+    assert!((calibrated.offset_cells_y - (-1.9)).abs() < 1e-4);
+    assert_eq!(calibrated.hold_ms, 190);
+    assert_eq!(calibrated.duration_ms, 290);
+    assert!(summary.contains("3 次人工拖曳訓練"));
 }

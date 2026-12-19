@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 
-use crate::models::{BoardDetection, SolutionPlan};
+use crate::models::{BlockShape, BoardDetection, SolutionPlan};
 
 /// 三個步驟的高對比配色 `(填色, 邊框色, 文字色)`。
 pub const STEP_PALETTE: [(Color32, Color32, Color32); 3] = [
@@ -41,6 +41,7 @@ pub fn draw_board_canvas(
     plan: Option<&SolutionPlan>,
     view_mode: usize,
     cell_size: f32,
+    training_target: Option<(usize, usize, &BlockShape)>,
 ) -> Option<(usize, usize)> {
     let pad = 10.0;
     let total = pad * 2.0 + cell_size * 8.0;
@@ -99,8 +100,10 @@ pub fn draw_board_canvas(
         }
     }
 
-    // 2. 繪製求解指引
-    if let Some(p) = plan {
+    // 2. 繪製求解指引或人工拖曳訓練目標
+    if let Some((t_row, t_col, t_shape)) = training_target {
+        draw_training_target(&painter, &cell_rect, t_row, t_col, t_shape);
+    } else if let Some(p) = plan {
         if view_mode == 0 {
             draw_overview(&painter, &cell_rect, p, base_bits);
         } else if view_mode >= 1 && view_mode <= p.steps.len() {
@@ -124,6 +127,35 @@ pub fn draw_board_canvas(
     }
 
     None
+}
+
+fn draw_training_target(
+    painter: &egui::Painter,
+    cell_rect: &dyn Fn(usize, usize) -> Rect,
+    target_row: usize,
+    target_col: usize,
+    shape: &BlockShape,
+) {
+    let fill = Color32::from_rgba_premultiplied(236, 72, 153, 120);
+    let border = Color32::from_rgb(244, 114, 182);
+    let text_color = Color32::from_rgb(253, 242, 248);
+
+    for &(dr, dc) in &shape.cells {
+        let r = target_row as i32 + dr;
+        let c = target_col as i32 + dc;
+        if (0..8).contains(&r) && (0..8).contains(&c) {
+            let cr = cell_rect(r as usize, c as usize).shrink(2.5);
+            painter.rect_filled(cr, Rounding::same(4.0), fill);
+            painter.rect_stroke(cr, Rounding::same(4.0), Stroke::new(2.5_f32, border));
+            painter.text(
+                cr.center(),
+                Align2::CENTER_CENTER,
+                "目標",
+                FontId::proportional(11.0),
+                text_color,
+            );
+        }
+    }
 }
 
 fn draw_overview(
