@@ -11,7 +11,14 @@ from src.capture.screen_capture import ScreenCapturer
 from src.capture.stability import FrameStabilityDetector
 from src.capture.window_tracker import find_window_by_title, list_visible_windows
 from src.config.profile_store import load_profile, save_profile
-from src.models import BlockShape, BoardDetection, CalibrationProfile, Region, SolutionPlan
+from src.models import (
+    BlockShape,
+    BoardDetection,
+    CalibrationProfile,
+    ColorCalibration,
+    Region,
+    SolutionPlan,
+)
 from src.solver.search import BlockBlastSolver
 from src.ui.board_canvas import BoardCanvas
 from src.ui.hotkey_listener import GlobalHotkeyListener
@@ -19,7 +26,7 @@ from src.ui.region_selector import select_screen_region
 from src.ui.tray_panel import TrayPanel
 from src.vision.block_detector import BlockDetector
 from src.vision.board_detector import BoardDetector
-from src.vision.color_model import auto_calibrate_colors
+from src.vision.color_model import adaptive_calibrate_colors, auto_calibrate_colors
 
 BG_ROOT = "#0b1120"
 BG_PANEL = "#1e293b"
@@ -45,6 +52,9 @@ class AssistantMainWindow:
 
         # 狀態資料
         self._profile: CalibrationProfile | None = load_profile()
+        self._last_colors: ColorCalibration | None = (
+            self._profile.colors if self._profile is not None else None
+        )
         self._detection: BoardDetection | None = None
         self._tray_shapes: list[BlockShape | None] = [None, None, None]
         self._plan: SolutionPlan | None = None
@@ -283,6 +293,7 @@ class AssistantMainWindow:
             )
 
         self._profile = profile
+        self._last_colors = colors
         save_profile(profile)
         self._stability.reset()
         self._set_status("校準完成並已儲存！正在進行首次辨識與計算...")
@@ -303,10 +314,17 @@ class AssistantMainWindow:
                 return
             self.root.after(0, lambda: self._set_status("擷取多幀並進行抗模糊辨識中..."))
             board_img, tray_img = self._capturer.capture_game_pair(profile, fused_frames=3)
-            detection = self._board_detector.detect(board_img, profile.colors)
+            # 每幀動態適應遊戲主題色彩，不依賴首次校準寫死的背景色
+            active_colors = adaptive_calibrate_colors(
+                board_img,
+                tray_img,
+                prev_colors=self._last_colors or profile.colors,
+            )
+            self._last_colors = active_colors
+            detection = self._board_detector.detect(board_img, active_colors)
             board_cell_px = board_img.shape[1] / 8.0
             tray_shapes = self._block_detector.detect_tray(
-                tray_img, profile.colors, board_cell_px=board_cell_px
+                tray_img, active_colors, board_cell_px=board_cell_px
             )
             plan = self._solver.solve(detection.to_bitboard(), tray_shapes)
             self.root.after(0, lambda: self._apply_results(detection, tray_shapes, plan))

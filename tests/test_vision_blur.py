@@ -11,7 +11,7 @@ from src.models import BlockShape
 from src.shapes import STANDARD_SHAPES
 from src.vision.block_detector import BlockDetector
 from src.vision.board_detector import BoardDetector
-from src.vision.color_model import auto_calibrate_colors
+from src.vision.color_model import adaptive_calibrate_colors, auto_calibrate_colors
 
 
 def _degrade_image(img_bgr: np.ndarray) -> np.ndarray:
@@ -24,10 +24,14 @@ def _degrade_image(img_bgr: np.ndarray) -> np.ndarray:
     return decoded
 
 
-def _render_synthetic_board(grid: list[list[bool]], cell_px: int = 36) -> np.ndarray:
+def _render_synthetic_board(
+    grid: list[list[bool]],
+    cell_px: int = 36,
+    empty_bgr: tuple[int, int, int] = (85, 43, 37),
+    line_bgr: tuple[int, int, int] = (72, 37, 31),
+) -> np.ndarray:
     size = cell_px * 8
-    # 深藍紫空格色（接近 Block Blast 真實風格，BGR 格式）
-    img = np.full((size, size, 3), (85, 43, 37), dtype=np.uint8)
+    img = np.full((size, size, 3), empty_bgr, dtype=np.uint8)
     palette = [
         (230, 120, 45),   # 藍
         (45, 195, 70),    # 綠
@@ -37,11 +41,20 @@ def _render_synthetic_board(grid: list[list[bool]], cell_px: int = 36) -> np.nda
     for r in range(8):
         for c in range(8):
             x0, y0 = c * cell_px, r * cell_px
-            cv2.rectangle(img, (x0, y0), (x0 + cell_px - 1, y0 + cell_px - 1), (72, 37, 31), 1)
+            cv2.rectangle(img, (x0, y0), (x0 + cell_px - 1, y0 + cell_px - 1), line_bgr, 1)
             if grid[r][c]:
                 color = palette[(r + c) % len(palette)]
                 cv2.rectangle(
                     img, (x0 + 2, y0 + 2), (x0 + cell_px - 3, y0 + cell_px - 3), color, -1
+                )
+                # 模擬真實方塊的立體高光與陰影邊框
+                cv2.line(img, (x0 + 3, y0 + 3), (x0 + cell_px - 4, y0 + 3), (255, 255, 255), 1)
+                cv2.line(
+                    img,
+                    (x0 + 3, y0 + cell_px - 4),
+                    (x0 + cell_px - 4, y0 + cell_px - 4),
+                    (30, 30, 30),
+                    1,
                 )
     return img
 
@@ -51,9 +64,9 @@ def _render_synthetic_tray(
     width: int = 288,
     height: int = 110,
     cell_px: int = 18,
+    bg_bgr: tuple[int, int, int] = (144, 83, 66),
 ) -> np.ndarray:
-    # 淺藍紫背景色（BGR）
-    img = np.full((height, width, 3), (144, 83, 66), dtype=np.uint8)
+    img = np.full((height, width, 3), bg_bgr, dtype=np.uint8)
     colors = [(235, 125, 45), (235, 210, 55), (45, 195, 70)]
 
     for slot_idx, shape in enumerate(shapes):
@@ -104,6 +117,59 @@ class TestVisionBlur(unittest.TestCase):
             self.assertIsNotNone(got, f"Slot {idx} missed under blur")
             assert got is not None and exp is not None
             self.assertEqual(got.cells, exp.cells, f"Slot {idx}: expected {exp.name}, got {got.name}")
+
+    def test_dynamic_theme_switching_and_light_theme(self) -> None:
+        """驗證遊戲主題從深藍切換為木頭棕、淺米白（空格比方塊亮）時能即時自動適應。"""
+        shape_map = {s.name: s for s in STANDARD_SHAPES}
+        # 故意製造高佔用率（超過 60% 佔用，只剩 24 格空）
+        expected_grid = [[False] * 8 for _ in range(8)]
+        for r in range(8):
+            for c in range(8):
+                if (r < 5) or (r == 5 and c < 4):
+                    expected_grid[r][c] = True
+        expected_grid[0][3] = False
+        expected_grid[1][4] = False
+        expected_grid[2][3] = False
+        expected_grid[3][3] = False
+
+        expected_tray: list[BlockShape | None] = [
+            shape_map["Z4_1"],
+            shape_map["1x4_1"],
+            shape_map["2x2"],
+        ]
+
+        # 1. 先在深藍主題校準取得舊顏色
+        blue_board = _render_synthetic_board(expected_grid, empty_bgr=(85, 43, 37), line_bgr=(72, 37, 31))
+        blue_tray = _render_synthetic_tray(expected_tray, bg_bgr=(144, 83, 66))
+        prev_colors = auto_calibrate_colors(blue_board, blue_tray)
+
+        # 2. 主題切換清單：暖棕木頭主題、淺米白主題（空格更亮）、暗黑霓虹主題
+        themes = [
+            ("warm_wood", (49, 89, 118), (35, 74, 96), (85, 144, 194)),
+            ("light_paper", (232, 236, 240), (205, 210, 216), (242, 245, 248)),
+            ("dark_neon", (28, 28, 32), (18, 18, 22), (42, 42, 48)),
+        ]
+
+        for name, empty_bgr, line_bgr, bg_bgr in themes:
+            board_img = _degrade_image(
+                _render_synthetic_board(expected_grid, empty_bgr=empty_bgr, line_bgr=line_bgr)
+            )
+            tray_img = _degrade_image(_render_synthetic_tray(expected_tray, bg_bgr=bg_bgr))
+
+            # 傳入前一個主題的 prev_colors，驗證能自動偵測主題變更並即時重校準
+            active_colors = adaptive_calibrate_colors(board_img, tray_img, prev_colors=prev_colors)
+            board_det = BoardDetector().detect(board_img, active_colors)
+            tray_det = BlockDetector().detect_tray(tray_img, active_colors, board_cell_px=36.0)
+
+            self.assertEqual(board_det.grid, expected_grid, f"Theme {name} board mismatch")
+            for idx, exp in enumerate(expected_tray):
+                got = tray_det[idx]
+                self.assertIsNotNone(got, f"Theme {name} slot {idx} missed")
+                assert got is not None and exp is not None
+                self.assertEqual(
+                    got.cells, exp.cells, f"Theme {name} slot {idx}: expected {exp.name}, got {got.name}"
+                )
+            prev_colors = active_colors
 
 
 if __name__ == "__main__":
