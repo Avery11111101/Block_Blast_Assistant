@@ -511,3 +511,106 @@ fn test_blend_online_calibration_smoothly_updates() {
     assert!(updated.gain_y > base.gain_y && updated.gain_y < true_gy as f32);
     assert!(updated.offset_cells_y < base.offset_cells_y && updated.offset_cells_y > true_off as f32);
 }
+
+#[test]
+fn test_clamp_cursor_strictly_stays_within_board_x_and_top() {
+    use block_blast_assistant::automation::visual_servo::clamp_cursor_to_board_for_servo;
+
+    let board = Region::new(949, 231, 310, 313);
+    let tray = Region::new(953, 574, 297, 110);
+
+    // 嘗試往棋盤右外側與頂緣上方拖曳，必須被嚴格限制在棋盤內
+    let (rx, ry) = clamp_cursor_to_board_for_servo(1500.0, 100.0, board, tray);
+    assert!(rx <= (board.left + board.width) as f64 - 2.0);
+    assert!(ry >= board.top as f64 + 2.0);
+
+    // 嘗試往棋盤左外側與槽位底緣下方拖曳
+    let (lx, ly) = clamp_cursor_to_board_for_servo(700.0, 900.0, board, tray);
+    assert!(lx >= board.left as f64 + 2.0);
+    assert!(ly <= (tray.top + tray.height) as f64 - 2.0);
+}
+
+#[test]
+fn test_compute_clamped_wiggle_targets_never_leave_board() {
+    use block_blast_assistant::automation::visual_servo::compute_clamped_wiggle_targets;
+
+    let board = Region::new(100, 200, 320, 320);
+    let tray = Region::new(100, 550, 320, 100);
+
+    // 貼近棋盤右上角時，晃動點仍不可越界
+    let pts = compute_clamped_wiggle_targets(416.0, 204.0, 14.0, board, tray);
+    for (x, y, _) in pts {
+        assert!(x >= 102.0 && x <= 418.0, "x out of board: {x}");
+        assert!(y >= 202.0 && y <= 648.0, "y out of bounds: {y}");
+    }
+    // 至少會有一個 X 方向點是往左安全移動的
+    assert!(pts.iter().any(|(x, _, is_x)| *is_x && *x < 410.0));
+    // Y 方向點應往安全下方移動
+    assert!(pts.iter().any(|(_, y, is_x)| !*is_x && *y > 210.0));
+}
+
+#[test]
+fn test_visual_tracker_rejects_tiny_outlier_and_line_preview_jump() {
+    use block_blast_assistant::automation::visual_tracker::track_dragged_block_with_prior;
+    use block_blast_assistant::models::ColorCalibration;
+    use block_blast_assistant::vision::img::BgrImage;
+
+    let size = 160usize; // cell_w = cell_h = 20px
+    let mut base_data = vec![0u8; size * size * 3];
+    for px in base_data.chunks_exact_mut(3) {
+        px[0] = 55;
+        px[1] = 35;
+        px[2] = 25;
+    }
+    let baseline = BgrImage::from_raw(size, size, base_data.clone());
+
+    let mut curr_data = base_data;
+    // 左側放置一個異常小的碎片（約 0.5x，模擬錄影中誤抓的左側殘影）
+    for y in 100..118 {
+        for x in 10..28 {
+            let idx = (y * size + x) * 3;
+            curr_data[idx] = 40;
+            curr_data[idx + 1] = 200;
+            curr_data[idx + 2] = 60;
+        }
+    }
+    // 右下方目標附近放置真實的 2x2 綠色浮空方塊（row=5..7, col=5..7）
+    for y in 100..140 {
+        for x in 100..140 {
+            let idx = (y * size + x) * 3;
+            curr_data[idx] = 40;
+            curr_data[idx + 1] = 200;
+            curr_data[idx + 2] = 60;
+        }
+    }
+    let current = BgrImage::from_raw(size, size, curr_data);
+    let shape = BlockShape::new("2x2", vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+
+    // 傳入靠近右側目標的預測中心 (120, 120)
+    let tracked = track_dragged_block_with_prior(
+        &baseline,
+        &current,
+        &shape,
+        &ColorCalibration::default(),
+        Some((120.0, 120.0)),
+    )
+    .expect("should track true 2x2 near prior");
+    assert!(tracked.col_f >= 4.5 && tracked.col_f <= 5.5, "got col_f={}", tracked.col_f);
+    assert!(tracked.detected_scale >= 0.85 && tracked.detected_scale <= 1.2);
+}
+
+#[test]
+fn test_servo_step_delta_moves_toward_target_and_clamps_length() {
+    use block_blast_assistant::automation::visual_servo::{
+        compute_servo_step_delta, is_tracking_jump_outlier,
+    };
+
+    // 目標在右上方（err_x > 0, err_y < 0）
+    let (dx, dy) = compute_servo_step_delta(120.0, -80.0, 1.5, 1.2, 30.0);
+    assert!(dx > 0.0 && dy < 0.0);
+    assert!((dx * dx + dy * dy).sqrt() <= 30.01);
+
+    // 突發瞬移超過 2.2 格必須判為 outlier
+    assert!(is_tracking_jump_outlier(20.0, 100.0, 140.0, 100.0, 20.0, 20.0, 2.2));
+    assert!(!is_tracking_jump_outlier(148.0, 104.0, 140.0, 100.0, 20.0, 20.0, 2.2));
+}

@@ -270,6 +270,7 @@ impl AssistantApp {
             spawn_auto_monitor(
                 Arc::clone(&shared),
                 Arc::clone(&busy),
+                Arc::clone(&auto_play_running),
                 Arc::clone(&stop_flag),
                 ui_tx.clone(),
                 cc.egui_ctx.clone(),
@@ -361,6 +362,7 @@ impl AssistantApp {
         spawn_auto_monitor(
             Arc::clone(&self.shared),
             Arc::clone(&self.busy),
+            Arc::clone(&self.auto_play_running),
             Arc::clone(&self.stop_flag),
             self.ui_tx.clone(),
             ctx.clone(),
@@ -1996,6 +1998,7 @@ fn run_capture_and_solve(
 fn spawn_auto_monitor(
     shared: Arc<Mutex<SharedRuntime>>,
     busy: Arc<AtomicBool>,
+    auto_play_running: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     tx: Sender<UiMessage>,
     repaint_ctx: egui::Context,
@@ -2031,6 +2034,13 @@ fn spawn_auto_monitor(
 
             if should_reset {
                 stability.reset();
+            }
+
+            // 自動拖曳進行中暫停背景辨識與重算，避免被抓起的方塊被誤判並覆蓋目標步驟
+            if auto_play_running.load(Ordering::Acquire) {
+                stability.reset();
+                thread::sleep(Duration::from_millis(120));
+                continue;
             }
 
             if !auto_enabled {

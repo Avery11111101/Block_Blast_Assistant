@@ -56,12 +56,24 @@ pub struct ServoSample {
     pub weight: f64,
 }
 
-/// 透過「拖曳中 vs 拖曳前基準圖」的雙重特徵追蹤浮空方塊位置。
+/// 透過「拖曳中 vs 拖曳前基準圖」的雙重特徵追蹤浮空方塊位置（無先驗位置版本）。
 pub fn track_dragged_block(
     baseline_board: &BgrImage,
     current_board: &BgrImage,
     shape: &BlockShape,
     colors: &ColorCalibration,
+) -> Option<TrackedBlockState> {
+    track_dragged_block_with_prior(baseline_board, current_board, shape, colors, None)
+}
+
+/// 透過「拖曳中 vs 拖曳前基準圖」的雙重特徵追蹤浮空方塊位置，
+/// 並支援傳入上一幀預測中心座標 `predicted_center_px` 以抵抗整排消行預覽發光干擾。
+pub fn track_dragged_block_with_prior(
+    baseline_board: &BgrImage,
+    current_board: &BgrImage,
+    shape: &BlockShape,
+    colors: &ColorCalibration,
+    predicted_center_px: Option<(f64, f64)>,
 ) -> Option<TrackedBlockState> {
     if baseline_board.is_empty()
         || current_board.is_empty()
@@ -82,7 +94,7 @@ pub fn track_dragged_block(
     let base_lab = bgr_to_lab(baseline_board);
     let curr_lab = bgr_to_lab(current_board);
 
-    // 1. 幀差浮空主體偵測（最突出的變動方塊連通區塊）
+    // 1. 幀差浮空主體偵測（過濾異常縮放碎片與巨大消行黏合塊）
     let diff_threshold = (colors.board_delta_threshold * 0.72).max(16.0);
     let mut diff_data = vec![0u8; w * h];
     for y in 0..h {
@@ -103,8 +115,8 @@ pub fn track_dragged_block(
 
     let one_cell_area = cell_w * cell_h;
     let expected_area = (shape.size().max(1) as f64) * one_cell_area;
-    let min_area = (one_cell_area * 0.25).max(12.0) as usize;
-    let max_area = (expected_area * 3.2).max(one_cell_area * 3.5) as usize;
+    let min_area = (expected_area * 0.40).max(one_cell_area * 0.35).max(12.0) as usize;
+    let max_area = (expected_area * 2.8).max(one_cell_area * 3.0) as usize;
 
     // (score, cx, cy, area, min_x, min_y, max_x, max_y)
     let mut best_blob: Option<(f64, f64, f64, usize, usize, usize, usize, usize)> = None;
@@ -139,12 +151,35 @@ pub fn track_dragged_block(
         if min_x > max_x || min_y > max_y {
             continue;
         }
+        let bw_cells = (max_x - min_x + 1) as f64 / cell_w;
+        let bh_cells = (max_y - min_y + 1) as f64 / cell_h;
+        let scale_w = bw_cells / shape_w;
+        let scale_h = bh_cells / shape_h;
+        // 拒絕明顯不是目標形狀的碎片（例如錄影中誤抓的 0.51x 小區塊）或拉長黏合塊
+        if !(0.65..=1.55).contains(&scale_w) || !(0.65..=1.55).contains(&scale_h) {
+            continue;
+        }
+
         let cx = (min_x + max_x + 1) as f64 * 0.5;
         let cy = (min_y + max_y + 1) as f64 * 0.5;
-        // 優先選擇面積接近預期方塊大小的突出區塊
+
+        // 若有上一幀預測位置，拒絕瞬間跳躍超過 2.4 格的異常候選
+        let prior_penalty = if let Some((pcx, pcy)) = predicted_center_px {
+            let dist_cells =
+                (((cx - pcx) / cell_w).powi(2) + ((cy - pcy) / cell_h).powi(2)).sqrt();
+            if dist_cells > 2.4 {
+                continue;
+            }
+            1.0 + dist_cells * 0.85
+        } else {
+            1.0
+        };
+
+        // 優先選擇面積與寬高比例皆接近預期方塊大小的突出區塊
         let area_ratio = (area as f64 / expected_area.max(1.0)).clamp(0.1, 4.0);
-        let ratio_penalty = (area_ratio.ln().abs()) * 0.4;
-        let score = (area as f64) / (1.0 + ratio_penalty);
+        let ratio_penalty = area_ratio.ln().abs() * 0.45
+            + ((scale_w - 1.0).abs() + (scale_h - 1.0).abs()) * 0.45;
+        let score = (area as f64) / ((1.0 + ratio_penalty) * prior_penalty);
         if best_blob
             .as_ref()
             .is_none_or(|(s, _, _, _, _, _, _, _)| score > *s)
@@ -153,8 +188,14 @@ pub fn track_dragged_block(
         }
     }
 
-    // 2. 棋盤格內變動 / 預覽陰影滑動視窗匹配
-    let preview_hit = detect_preview_cell_center(&base_lab, &curr_lab, shape, diff_threshold);
+    // 2. 棋盤格內變動 / 預覽陰影滑動視窗匹配（含抗整排消行預覽與先驗距離過濾）
+    let preview_hit = detect_preview_cell_center(
+        &base_lab,
+        &curr_lab,
+        shape,
+        diff_threshold,
+        predicted_center_px,
+    );
 
     // 3. 雙重特徵融合
     let (final_cx, final_cy, confidence, dual_confirmed, blob_area_px, bbox_cells, detected_scale) =
@@ -234,11 +275,13 @@ pub fn track_dragged_block(
 }
 
 /// 計算 8×8 每格中央 45% 核心區域相對於基準圖的 LAB 變動，並以形狀遮罩做滑動視窗匹配。
+/// 內建整排消行預覽染色偵測與上一幀位置先驗加權，避免方塊靠近目標格觸發整排發光時誤抓別格。
 fn detect_preview_cell_center(
     base_lab: &crate::vision::img::LabImage,
     curr_lab: &crate::vision::img::LabImage,
     shape: &BlockShape,
     diff_threshold: f32,
+    predicted_center_px: Option<(f64, f64)>,
 ) -> Option<(f64, f64, f32)> {
     let w = base_lab.width;
     let h = base_lab.height;
@@ -272,26 +315,72 @@ fn detect_preview_cell_center(
         return None;
     }
 
-    // 預覽陰影通常比實體方塊更淡，門檻設為幀差門檻的一半
+    let cell_w = w as f64 / 8.0;
+    let cell_h = h as f64 / 8.0;
+
+    // 偵測是否出現整列 / 整欄的消行預覽發光效果（高變動格數 >= 6）
     let preview_min = (diff_threshold * 0.45).max(8.0);
+    let strong_min = (diff_threshold * 0.78).max(14.0);
+    let mut row_strong = [false; 8];
+    let mut col_strong = [false; 8];
+    for r in 0..8 {
+        let count = (0..8).filter(|&c| cell_delta[r][c] >= strong_min).count();
+        if count >= 6 && sw < 6 {
+            row_strong[r] = true;
+        }
+    }
+    for c in 0..8 {
+        let count = (0..8).filter(|&r| cell_delta[r][c] >= strong_min).count();
+        if count >= 6 && sh < 6 {
+            col_strong[c] = true;
+        }
+    }
+
     let shape_len = shape.cells.len() as f32;
     let mut best: Option<(f32, usize, usize)> = None;
 
     for r0 in 0..=(8 - sh) {
         for c0 in 0..=(8 - sw) {
+            let cx = (c0 as f64 + sw as f64 * 0.5) * cell_w;
+            let cy = (r0 as f64 + sh as f64 * 0.5) * cell_h;
+
+            let dist_penalty = if let Some((pcx, pcy)) = predicted_center_px {
+                let d = (((cx - pcx) / cell_w).powi(2) + ((cy - pcy) / cell_h).powi(2)).sqrt();
+                if d > 2.6 {
+                    continue;
+                }
+                1.0 / (1.0 + d as f32 * 0.65)
+            } else {
+                1.0
+            };
+
             let mut hit_sum = 0.0_f32;
             let mut min_cell = f32::MAX;
+            let mut preview_overlap = 0usize;
             for &(dr, dc) in &shape.cells {
-                let d = cell_delta[r0 + dr as usize][c0 + dc as usize];
+                let rr = r0 + dr as usize;
+                let cc = c0 + dc as usize;
+                let d = cell_delta[rr][cc];
                 hit_sum += d.min(diff_threshold * 1.6);
                 if d < min_cell {
                     min_cell = d;
+                }
+                if row_strong[rr] || col_strong[cc] {
+                    preview_overlap += 1;
                 }
             }
             if min_cell < preview_min {
                 continue;
             }
-            let avg_score = (hit_sum / shape_len) / (diff_threshold * 1.4).max(1.0);
+            // 若沒有先驗位置且整塊都落在整排消行預覽亮光帶內，略微降權以免誤選舊排
+            let line_penalty = if predicted_center_px.is_none() && preview_overlap == shape.cells.len() {
+                0.75
+            } else {
+                1.0
+            };
+            let avg_score = ((hit_sum / shape_len) / (diff_threshold * 1.4).max(1.0))
+                * dist_penalty
+                * line_penalty;
             if best.as_ref().is_none_or(|(s, _, _)| avg_score > *s) {
                 best = Some((avg_score, r0, c0));
             }
@@ -299,8 +388,6 @@ fn detect_preview_cell_center(
     }
 
     let (score, r0, c0) = best?;
-    let cell_w = w as f64 / 8.0;
-    let cell_h = h as f64 / 8.0;
     let cx = (c0 as f64 + sw as f64 * 0.5) * cell_w;
     let cy = (r0 as f64 + sh as f64 * 0.5) * cell_h;
     Some((cx, cy, score.clamp(0.0, 1.0)))

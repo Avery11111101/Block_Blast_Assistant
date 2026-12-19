@@ -16,9 +16,106 @@ use std::time::{Duration, Instant};
 use crate::automation::drag_debug::DragStepDebugRecord;
 use crate::automation::mouse_drag::AutoDragConfig;
 #[cfg(target_os = "macos")]
-use crate::automation::visual_tracker::{fit_servo_samples, track_dragged_block};
+use crate::automation::visual_tracker::{fit_servo_samples, track_dragged_block_with_prior};
 use crate::automation::visual_tracker::ServoSample;
 use crate::models::{BlockShape, BoardDetection, CalibrationProfile, PlacementStep, Region};
+
+/// 將視覺閉迴路拖曳的游標座標嚴格限制在合法操作範圍內：
+/// - 水平方向：嚴格限制於棋盤左右邊界內（內縮 2px），絕不再跑出棋盤外嘗試。
+/// - 垂直方向：不可超過棋盤頂緣；下緣容許至槽位底緣（因抓取偏移 `offset_cells_y` 存在，
+///   放置於最下排時游標可能位於棋盤底線下方的槽位區）。
+pub fn clamp_cursor_to_board_for_servo(
+    nx: f64,
+    ny: f64,
+    board_region: Region,
+    tray_region: Region,
+) -> (f64, f64) {
+    let pad = 2.0_f64;
+    let min_x = board_region.left as f64 + pad;
+    let max_x = (board_region.left as f64 + board_region.width.max(1) as f64 - pad).max(min_x);
+    let min_y = board_region.top as f64 + pad;
+    let tray_bottom = tray_region.top as f64 + tray_region.height.max(1) as f64;
+    let max_y = (tray_bottom - pad).max(min_y);
+    (nx.clamp(min_x, max_x), ny.clamp(min_y, max_y))
+}
+
+/// 計算不超出棋盤邊界的 3 個微幅晃動量測點 `(x, y, is_x_axis)`。
+/// 若往正方向會貼近或撞上邊界，則自動反轉往安全方向晃動。
+pub fn compute_clamped_wiggle_targets(
+    base_x: f64,
+    base_y: f64,
+    wiggle_px: f64,
+    board_region: Region,
+    tray_region: Region,
+) -> [(f64, f64, bool); 3] {
+    let (p1x, p1y) =
+        clamp_cursor_to_board_for_servo(base_x + wiggle_px, base_y, board_region, tray_region);
+    let first_x = if (p1x - base_x).abs() >= wiggle_px * 0.45 {
+        (p1x, p1y, true)
+    } else {
+        let (rx, ry) =
+            clamp_cursor_to_board_for_servo(base_x - wiggle_px, base_y, board_region, tray_region);
+        (rx, ry, true)
+    };
+
+    let (p2x, p2y) =
+        clamp_cursor_to_board_for_servo(base_x - wiggle_px, base_y, board_region, tray_region);
+    let second_x = if (p2x - base_x).abs() >= wiggle_px * 0.45 && (p2x - first_x.0).abs() > 4.0 {
+        (p2x, p2y, true)
+    } else {
+        let (rx, ry) =
+            clamp_cursor_to_board_for_servo(base_x + wiggle_px, base_y, board_region, tray_region);
+        (rx, ry, true)
+    };
+
+    let (p3x, p3y) =
+        clamp_cursor_to_board_for_servo(base_x, base_y - wiggle_px, board_region, tray_region);
+    let third_y = if (p3y - base_y).abs() >= wiggle_px * 0.45 {
+        (p3x, p3y, false)
+    } else {
+        let (rx, ry) =
+            clamp_cursor_to_board_for_servo(base_x, base_y + wiggle_px, board_region, tray_region);
+        (rx, ry, false)
+    };
+
+    [first_x, second_x, third_y]
+}
+
+/// 計算單步閉迴路阻尼逼近位移 `(step_dx, step_dy)`，確保穩定往目標靠近而不震盪。
+pub fn compute_servo_step_delta(
+    err_x: f64,
+    err_y: f64,
+    local_gx: f64,
+    local_gy: f64,
+    max_step_px: f64,
+) -> (f64, f64) {
+    let gx = local_gx.clamp(0.8, 2.2);
+    let gy = local_gy.clamp(0.8, 2.2);
+    let raw_dx = (err_x / gx) * 0.72;
+    let raw_dy = (err_y / gy) * 0.72;
+    let move_len = (raw_dx * raw_dx + raw_dy * raw_dy).sqrt();
+    if move_len > max_step_px && move_len > 1e-6 {
+        let s = max_step_px / move_len;
+        (raw_dx * s, raw_dy * s)
+    } else {
+        (raw_dx, raw_dy)
+    }
+}
+
+/// 判斷新追蹤到的方塊中心是否與預測位置差距過大（例如被整排消行預覽亮光誤導而瞬移）。
+pub fn is_tracking_jump_outlier(
+    new_cx: f64,
+    new_cy: f64,
+    pred_cx: f64,
+    pred_cy: f64,
+    cell_w: f64,
+    cell_h: f64,
+    max_jump_cells: f64,
+) -> bool {
+    let dx = (new_cx - pred_cx) / cell_w.max(1.0);
+    let dy = (new_cy - pred_cy) / cell_h.max(1.0);
+    (dx * dx + dy * dy).sqrt() > max_jump_cells
+}
 
 /// 單次視覺自動校正挑選的目標位置。
 #[derive(Debug, Clone)]
@@ -388,14 +485,9 @@ pub fn execute_visual_servo_drag_step(
                    prev_ix: &mut i64,
                    prev_iy: &mut i64,
                    drag_steps: &mut usize| {
-        let clamped_x = nx.clamp(
-            board_region.left as f64 - cell_w,
-            board_region.left as f64 + board_region.width as f64 + cell_w,
-        );
-        let clamped_y = ny.clamp(
-            board_region.top as f64 - cell_h * 0.5,
-            tray_region.top as f64 + tray_region.height as f64,
-        );
+        // 嚴格限制游標於棋盤安全範圍內（水平絕不超出棋盤，垂直不超過棋盤頂緣）
+        let (clamped_x, clamped_y) =
+            clamp_cursor_to_board_for_servo(nx, ny, board_region, tray_region);
         let sub_steps = 3usize;
         for s in 1..=sub_steps {
             let t = s as f64 / sub_steps as f64;
@@ -440,7 +532,9 @@ pub fn execute_visual_servo_drag_step(
             break;
         }
         if let Ok(curr_b) = capturer.capture_region(board_region) {
-            if let Some(st) = track_dragged_block(&baseline_board, &curr_b, &step.shape, &profile.colors) {
+            if let Some(st) =
+                track_dragged_block_with_prior(&baseline_board, &curr_b, &step.shape, &profile.colors, None)
+            {
                 found_state = Some(st);
                 let (bcx, bcy) = st.screen_center(board_region);
                 on_track(VisualTrackOverlay {
@@ -489,7 +583,7 @@ pub fn execute_visual_servo_drag_step(
         };
     };
 
-    // 3. 棋盤邊微幅晃動探測（估測當下實際水平與垂直倍率）
+    // 3. 棋盤內微幅晃動探測（預先限制在棋盤邊界內，不撞出邊界）
     on_phase("棋盤邊微幅晃動量測移動倍率...");
     let mut local_gx = config.gain_x.clamp(0.8, 2.2) as f64;
     let mut local_gy = config.gain_y.clamp(0.8, 2.2) as f64;
@@ -498,14 +592,16 @@ pub fn execute_visual_servo_drag_step(
     let base_cursor_x = cur_x;
     let base_cursor_y = cur_y;
 
-    for (wx, wy, is_x) in [
-        (base_cursor_x + wiggle_px, base_cursor_y, true),
-        (base_cursor_x - wiggle_px, base_cursor_y, true),
-        (base_cursor_x, base_cursor_y - wiggle_px, false),
-    ] {
+    for (wx, wy, is_x) in
+        compute_clamped_wiggle_targets(base_cursor_x, base_cursor_y, wiggle_px, board_region, tray_region)
+    {
         if abort.load(Ordering::Relaxed) || t_drag.elapsed() >= timeout {
             break;
         }
+        let prev_cx_local = last_state.center_x_px;
+        let prev_cy_local = last_state.center_y_px;
+        let prev_cur_x = cur_x;
+        let prev_cur_y = cur_y;
         drag_to(
             wx,
             wy,
@@ -518,9 +614,30 @@ pub fn execute_visual_servo_drag_step(
         if !sleep_chk(55) {
             break;
         }
+        let pred_local = (
+            prev_cx_local + (cur_x - prev_cur_x) * local_gx,
+            prev_cy_local + (cur_y - prev_cur_y) * local_gy,
+        );
         if let Ok(curr_b) = capturer.capture_region(board_region) {
-            if let Some(st) = track_dragged_block(&baseline_board, &curr_b, &step.shape, &profile.colors) {
+            if let Some(st) = track_dragged_block_with_prior(
+                &baseline_board,
+                &curr_b,
+                &step.shape,
+                &profile.colors,
+                Some(pred_local),
+            ) {
                 let (ncx, ncy) = st.screen_center(board_region);
+                if is_tracking_jump_outlier(
+                    st.center_x_px,
+                    st.center_y_px,
+                    pred_local.0,
+                    pred_local.1,
+                    cell_w,
+                    cell_h,
+                    2.2,
+                ) {
+                    continue;
+                }
                 on_track(VisualTrackOverlay {
                     row_f: st.row_f,
                     col_f: st.col_f,
@@ -559,10 +676,11 @@ pub fn execute_visual_servo_drag_step(
         }
     }
 
-    // 4. 逐格閉迴路逼近（連續 2 幀誤差 ≤ 0.25 格才放開）
+    // 4. 逐格閉迴路逼近（連續 2 幀誤差 ≤ 0.25 格才放開，含先驗連續追蹤與邊界防空轉）
     on_phase("逐格閉迴路對齊目標格...");
     let mut aligned_streak = 0usize;
     let mut lost_streak = 0usize;
+    let mut boundary_stuck_streak = 0usize;
     let max_step_px = 0.85_f64 * cell_h.max(cell_w);
     let mut failed_reason: Option<String> = None;
 
@@ -576,7 +694,15 @@ pub fn execute_visual_servo_drag_step(
         let rounded_row = last_state.row_f.round() as i32;
         let rounded_col = last_state.col_f.round() as i32;
         let on_target_cell = rounded_row == step.row as i32 && rounded_col == step.col as i32;
+        let is_aligned_now = on_target_cell && err_row.abs() <= 0.25 && err_col.abs() <= 0.25;
 
+        if is_aligned_now {
+            aligned_streak += 1;
+        } else {
+            aligned_streak = 0;
+        }
+
+        // 先更新 aligned_streak 再回報 UI，避免畫面出現「誤差大但對齊 1/2」的矛盾狀態
         on_track(VisualTrackOverlay {
             row_f: last_state.row_f,
             col_f: last_state.col_f,
@@ -593,8 +719,12 @@ pub fn execute_visual_servo_drag_step(
             ),
         });
 
-        if on_target_cell && err_row.abs() <= 0.25 && err_col.abs() <= 0.25 {
-            aligned_streak += 1;
+        let prev_cur_x = cur_x;
+        let prev_cur_y = cur_y;
+        let prev_cx_local = last_state.center_x_px;
+        let prev_cy_local = last_state.center_y_px;
+
+        if is_aligned_now {
             on_phase(&format!("已對齊目標格 ({aligned_streak}/2 幀確認)..."));
             if aligned_streak >= 2 {
                 break;
@@ -603,16 +733,8 @@ pub fn execute_visual_servo_drag_step(
                 break;
             }
         } else {
-            aligned_streak = 0;
-            let raw_dx = (err_x / local_gx) * 0.72;
-            let raw_dy = (err_y / local_gy) * 0.72;
-            let move_len = (raw_dx * raw_dx + raw_dy * raw_dy).sqrt();
-            let (step_dx, step_dy) = if move_len > max_step_px && move_len > 1e-6 {
-                let s = max_step_px / move_len;
-                (raw_dx * s, raw_dy * s)
-            } else {
-                (raw_dx, raw_dy)
-            };
+            let (step_dx, step_dy) =
+                compute_servo_step_delta(err_x, err_y, local_gx, local_gy, max_step_px);
 
             drag_to(
                 cur_x + step_dx,
@@ -623,13 +745,53 @@ pub fn execute_visual_servo_drag_step(
                 &mut prev_iy,
                 &mut drag_steps,
             );
+
+            let actual_move = ((cur_x - prev_cur_x).powi(2) + (cur_y - prev_cur_y).powi(2)).sqrt();
+            let dist_cells = (err_row.powi(2) + err_col.powi(2)).sqrt();
+            if actual_move < 0.8 && dist_cells > 0.55 {
+                boundary_stuck_streak += 1;
+                if boundary_stuck_streak >= 3 {
+                    failed_reason = Some("已抵達棋盤安全邊界，無法繼續往目標方向移動".to_string());
+                    break;
+                }
+            } else {
+                boundary_stuck_streak = 0;
+            }
+
             if !sleep_chk(50) {
                 break;
             }
         }
 
+        let pred_local = (
+            prev_cx_local + (cur_x - prev_cur_x) * local_gx,
+            prev_cy_local + (cur_y - prev_cur_y) * local_gy,
+        );
         if let Ok(curr_b) = capturer.capture_region(board_region) {
-            if let Some(st) = track_dragged_block(&baseline_board, &curr_b, &step.shape, &profile.colors) {
+            if let Some(st) = track_dragged_block_with_prior(
+                &baseline_board,
+                &curr_b,
+                &step.shape,
+                &profile.colors,
+                Some(pred_local),
+            ) {
+                if is_tracking_jump_outlier(
+                    st.center_x_px,
+                    st.center_y_px,
+                    pred_local.0,
+                    pred_local.1,
+                    cell_w,
+                    cell_h,
+                    2.2,
+                ) {
+                    // 視為消行預覽或瞬間雜訊干擾，忽略本次突變幀
+                    lost_streak += 1;
+                    if lost_streak >= 5 {
+                        failed_reason = Some("追蹤連續異常跳變（可能受消行預覽干擾）".to_string());
+                        break;
+                    }
+                    continue;
+                }
                 lost_streak = 0;
                 let (ncx, ncy) = st.screen_center(board_region);
                 samples.push(ServoSample {
@@ -645,8 +807,8 @@ pub fn execute_visual_servo_drag_step(
                 last_state = st;
             } else {
                 lost_streak += 1;
-                if lost_streak >= 4 {
-                    failed_reason = Some("拖曳途中連續 4 幀遺失浮空方塊（可能已掉落）".to_string());
+                if lost_streak >= 5 {
+                    failed_reason = Some("拖曳途中連續 5 幀遺失浮空方塊（可能已掉落或受預覽遮蔽）".to_string());
                     break;
                 }
             }
