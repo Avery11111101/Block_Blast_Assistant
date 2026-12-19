@@ -6,14 +6,14 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#0047ab">
   <meta name="google-site-verification" content="lGdTkrfdCT2FUQpn4oHIMqfByy7wyhWoOFupZgknlTY" />
-  <title>Block Blast Assistant | 8×8 方塊消除圖片辨識與高分求解器</title>
+  <title>方塊爆破求解器｜8×8 Block Blast 截圖辨識與 Combo 最佳解法計算</title>
   <meta
     name="description"
-    content="免費純前端 Block Blast 8×8 方塊消除圖片辨識與高分求解器。上傳、拖放或 Ctrl+V 貼上遊戲截圖，透過 CIE LAB 抗模糊辨識與 64-bit Bitboard 演算法，即時算出三塊連消最佳放置順序，免安裝且不回傳任何圖片。"
+    content="免費免安裝的 8×8 方塊爆破求解器（Block Blast Solver）。支援截圖上傳、拖放與 Ctrl+V 貼上自動辨識及 5×5 手動修正，瀏覽器本地運算不上傳圖片，一鍵算出最佳放置順序與高分 Combo 連消步驟。"
   >
   <meta
     name="keywords"
-    content="Block Blast, Block Blast Solver, Block Blast Assistant, 方塊消除求解器, 8x8 方塊消除, 俄羅斯方塊求解, 圖片辨識, Bitboard, 連消攻略, 高分技巧"
+    content="方塊爆破求解器, Block Blast 求解器, Block Blast Solver, Block Blast Assistant, Block Blast 計算器, 8x8 方塊消除求解, Block Blast 截圖辨識, Block Blast 高分攻略, 連消 Combo 計算, 方塊爆破輔助工具"
   >
   <meta name="author" content="Avery">
   <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">
@@ -27,20 +27,20 @@
   <!-- Open Graph / 社群分享中繼資料 -->
   <meta property="og:type" content="website">
   <meta property="og:locale" content="zh_TW">
-  <meta property="og:site_name" content="Block Blast Assistant">
-  <meta property="og:title" content="Block Blast Assistant | 8×8 方塊消除圖片辨識與高分求解器">
+  <meta property="og:site_name" content="方塊爆破求解器">
+  <meta property="og:title" content="方塊爆破求解器｜8×8 Block Blast 截圖辨識與 Combo 最佳解法計算">
   <meta
     property="og:description"
-    content="上傳或貼上 Block Blast 遊戲截圖，純前端本機執行 CIE LAB 辨識與 64-bit Bitboard 連消最佳路徑計算。"
+    content="免費免下載的 8×8 方塊爆破求解器（Block Blast Solver），支援截圖貼上辨識與 5×5 手動修正，瀏覽器本地運算算出最佳連消順序。"
   >
   <meta property="og:url" content="https://avery11111101.github.io/Block_Blast_Assistant/">
 
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary">
-  <meta name="twitter:title" content="Block Blast Assistant | 8×8 方塊消除圖片辨識與高分求解器">
+  <meta name="twitter:title" content="方塊爆破求解器｜8×8 Block Blast 截圖辨識與 Combo 最佳解法計算">
   <meta
     name="twitter:description"
-    content="純前端 8×8 方塊消除截圖辨識與高分求解器，支援拖放上傳與 Ctrl+V 貼上，計算三塊連消最佳擺放順序。"
+    content="純前端 8×8 方塊爆破求解器，支援拖放上傳與 Ctrl+V 貼上遊戲截圖，計算三塊高分 Combo 連消最佳擺放順序。"
   >
 
   <link rel="stylesheet" href="./css/styles.css">
@@ -48,27 +48,68 @@
   <script type="application/ld+json">
     {
       "@context": "https://schema.org",
-      "@type": "WebApplication",
-      "name": "Block Blast Assistant",
-      "alternateName": "Block Blast 8×8 方塊消除圖片辨識與高分求解器",
-      "url": "https://avery11111101.github.io/Block_Blast_Assistant/",
-      "description": "純前端執行的 Block Blast 8×8 方塊消除遊戲輔助求解器，支援遊戲截圖上傳、抗模糊 CIE LAB 棋盤與方塊辨識、手動修正及 64-bit Bitboard 連消最佳路徑規劃。",
-      "applicationCategory": "GameApplication",
-      "operatingSystem": "Any",
-      "browserRequirements": "Requires JavaScript and HTML5 Canvas",
-      "inLanguage": "zh-Hant",
-      "isAccessibleForFree": true,
-      "offers": {
-        "@type": "Offer",
-        "price": "0",
-        "priceCurrency": "TWD"
-      },
-      "featureList": [
-        "遊戲截圖點擊上傳、拖放上傳與剪貼簿貼上",
-        "CIE LAB 抗模糊 8×8 棋盤與下方三槽位方塊自動辨識",
-        "64-bit Bitboard 連消 Combo 優先最佳擺放順序求解",
-        "棋盤格點擊手動修正與 5×5 方塊編輯器",
-        "純瀏覽器本機運算，不上傳圖片至伺服器"
+      "@graph": [
+        {
+          "@type": "WebApplication",
+          "name": "方塊爆破求解器",
+          "alternateName": [
+            "Block Blast Assistant",
+            "Block Blast Solver",
+            "Block Blast 求解器",
+            "8×8 方塊消除求解器"
+          ],
+          "url": "https://avery11111101.github.io/Block_Blast_Assistant/",
+          "sameAs": [
+            "https://github.com/Avery11111101/Block_Blast_Assistant"
+          ],
+          "description": "免費免安裝的 8×8 方塊爆破求解器（Block Blast Solver），支援遊戲截圖上傳與貼上辨識、5×5 手動修正及 64-bit Bitboard 連消最佳路徑計算，所有運算皆於瀏覽器本地完成。",
+          "applicationCategory": "GameApplication",
+          "operatingSystem": "Any",
+          "browserRequirements": "Requires JavaScript and HTML5 Canvas",
+          "inLanguage": "zh-Hant",
+          "isAccessibleForFree": true,
+          "offers": {
+            "@type": "Offer",
+            "price": "0",
+            "priceCurrency": "TWD"
+          },
+          "featureList": [
+            "遊戲截圖點擊上傳、拖放上傳與 Ctrl+V 貼上自動辨識",
+            "CIE LAB 抗模糊 8×8 棋盤與下方三槽位方塊辨識",
+            "64-bit Bitboard 三塊最佳放置順序與 Combo 連消計算",
+            "8×8 棋盤格點擊修正與 5×5 方塊手動編輯器",
+            "純瀏覽器本地運算，不上傳圖片至伺服器"
+          ]
+        },
+        {
+          "@type": "FAQPage",
+          "mainEntity": [
+            {
+              "@type": "Question",
+              "name": "Block Blast 截圖辨識出錯怎麼辦？",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "可先使用「框選 8×8 棋盤」與「框選下方三槽位」拖曳對齊遊戲區域；若個別格子或形狀仍有誤差，直接點擊右側 8×8 棋盤格翻轉狀態，或點擊下方槽位開啟 5×5 方塊編輯器與標準形狀快選微調，修改後系統會立即重新計算最佳 1→2→3 放置順序。"
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "上傳遊戲截圖會外洩或存到伺服器嗎？",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "不會。本方塊爆破求解器為純前端開源工具，所有 CIE LAB 影像辨識、形狀比對與 64-bit Bitboard 最佳路徑搜尋都在您的瀏覽器本地端執行，圖片不會離開裝置或上傳至任何伺服器。"
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "除了用求解器，怎麼穩定打出高分 Combo？",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "建議每回合將下方三個方塊視為一組通盤規劃，優先維持每輪至少消除一行以續接 Combo，同時盡量保留中央 3×3 與邊緣長條的完整空位，避免製造難以填補的孤立死洞。"
+              }
+            }
+          ]
+        }
       ]
     }
   </script>
@@ -80,9 +121,20 @@
     <div class="header-inner">
       <div class="brand-block">
         <span class="brand-tag">8×8 BITBOARD SOLVER</span>
-        <h1 id="main-title" tabindex="-1">Block Blast 圖片辨識與高分求解</h1>
+        <h1 id="main-title" tabindex="-1">方塊爆破求解器（Block Blast Assistant）</h1>
       </div>
-      <p class="header-note">純前端 CIE LAB 抗模糊辨識 ＋ 64-bit Bitboard 連消最佳路徑</p>
+      <div class="header-actions">
+        <p class="header-note">8×8 截圖辨識與高分 Combo 連消計算</p>
+        <a
+          class="github-link"
+          href="https://github.com/Avery11111101/Block_Blast_Assistant"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="前往方塊爆破求解器 GitHub 原始碼倉庫（開啟新分頁）"
+        >
+          GitHub 原始碼
+        </a>
+      </div>
     </div>
   </header>
 
@@ -247,29 +299,39 @@
 
   <section class="seo-guide" aria-labelledby="guide-heading">
     <div class="seo-guide-inner">
-      <h2 id="guide-heading">關於 Block Blast Assistant（8×8 方塊消除求解器）</h2>
+      <h2 id="guide-heading">關於方塊爆破求解器（Block Blast Solver）</h2>
       <p>
-        Block Blast Assistant 是專為 8×8 方塊消除遊戲設計的純前端線上輔助工具，結合抗模糊影像辨識與 64-bit Bitboard 搜尋演算法，協助玩家在每回合三塊方塊中找出最高 Combo 連消與最佳存活空間的放置順序。
+        <strong>方塊爆破求解器</strong>（英文專案名：Block Blast Assistant）是免下載、免安裝的 8×8 方塊消除線上計算器與輔助工具。支援上傳、拖放或 Ctrl+V 貼上遊戲截圖，透過抗模糊 CIE LAB 影像辨識與 64-bit Bitboard 搜尋演算法，在每回合三個方塊中即時算出最高 Combo 連消與存活空間最佳的 1→2→3 放置順序。若您需要桌面版工具或檢視演算法原始碼，歡迎前往
+        <a
+          href="https://github.com/Avery11111101/Block_Blast_Assistant"
+          target="_blank"
+          rel="noopener noreferrer"
+        >GitHub 開源專案頁面</a>。
       </p>
       <div class="seo-faq-list">
         <details name="seo-faq">
-          <summary>如何使用截圖辨識與高分求解？</summary>
-          <p>點擊「選擇圖片」、點擊中間上傳框、拖放 PNG/JPG/WebP 遊戲截圖，或直接使用 Ctrl+V（或「貼上截圖」按鈕）貼上畫面。若預設框選範圍略有偏差，可點擊「框選 8×8 棋盤」或「框選下方三槽位」拖曳對齊後自動重算。</p>
+          <summary>Block Blast 截圖辨識出錯怎麼辦？</summary>
+          <p>可先使用「框選 8×8 棋盤」與「框選下方三槽位」拖曳對齊遊戲區域；若個別格子或形狀仍有誤差，直接點擊右側 8×8 棋盤格翻轉狀態，或點擊下方槽位開啟 5×5 方塊編輯器與標準形狀快選微調，修改後系統會立即重新計算最佳 1→2→3 放置順序。</p>
         </details>
         <details name="seo-faq">
-          <summary>辨識若有誤差該如何手動微調？</summary>
-          <p>右側 8×8 棋盤可直接點擊任何格子切換占用狀態，下方三個槽位也可點擊開啟 5×5 方塊編輯器或快選標準方塊形狀，修改後系統會立即重新計算最佳 1→2→3 放置路徑。</p>
+          <summary>上傳遊戲截圖會外洩或存到伺服器嗎？</summary>
+          <p>不會。本方塊爆破求解器為純前端開源工具，所有 CIE LAB 影像辨識、形狀比對與 64-bit Bitboard 最佳路徑搜尋都在您的瀏覽器本地端執行，圖片不會離開裝置或上傳至任何伺服器。</p>
         </details>
         <details name="seo-faq">
-          <summary>上傳的遊戲截圖會傳送到伺服器嗎？</summary>
-          <p>不會。所有 CIE LAB 色彩校準、方塊形狀比對與 Bitboard 最佳路徑搜尋都在您的瀏覽器本機端完成，確保隱私與即時反應速度。</p>
+          <summary>除了用求解器，怎麼穩定打出高分 Combo？</summary>
+          <p>建議每回合將下方三個方塊視為一組通盤規劃，優先維持每輪至少消除一行以續接 Combo，同時盡量保留中央 3×3 與邊緣長條的完整空位，避免製造難以填補的孤立死洞。</p>
         </details>
       </div>
     </div>
   </section>
 
   <footer class="site-footer">
-    <p>所有影像辨識與 Bitboard 運算皆於瀏覽器本機執行，不會上傳任何圖片至伺服器。</p>
+    <p>所有影像辨識與 Bitboard 運算皆於瀏覽器本地端執行，不會上傳任何圖片至伺服器。</p>
+    <a
+      href="https://github.com/Avery11111101/Block_Blast_Assistant"
+      target="_blank"
+      rel="noopener noreferrer"
+    >GitHub：Avery11111101/Block_Blast_Assistant</a>
   </footer>
 
   <!-- 原生 Modal Dialog：5×5 方塊手動編輯器 -->
