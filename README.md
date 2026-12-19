@@ -91,6 +91,11 @@ cargo run --release
 
 ## 📜 更新日誌 (Changelog)
 
+### v3.2.0
+- **新增完整 macOS 原生支援**：實作 CoreGraphics 螢幕擷取與 Retina 縮放對齊、視窗清單追蹤、全域熱鍵監聽（`F8` / `F9` / `Esc`），以及透明覆蓋層兩步驟框選校準。
+- **iPhone 鏡像自動拖曳與偏移補償**：支援在 macOS「iPhone 鏡像」視窗自動執行長壓等待放大、依棋盤比例與游標偏移補償的平滑拖曳放置，並可透過 `Esc` 或按鈕即時中斷。
+- **macOS Universal DMG 與跨平台 CI**：新增 `arm64` + `x64` Universal Binary `.dmg` 安裝包打包流程（含 SVG 自訂背景與應用程式圖示）。
+
 ### v3.1.0
 - **新增 GitHub Pages 線上網頁版**：將 Bitboard 求解器與 CIE LAB 視覺引擎完整移植為純前端 ES Modules（`docs/`），支援瀏覽器本機截圖辨識、拖放／貼上圖片與手動修正，無需安裝即可使用。
 
