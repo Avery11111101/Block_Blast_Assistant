@@ -3,6 +3,7 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 ![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078D6.svg)
 ![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange.svg)
+[![GitHub Pages](https://img.shields.io/badge/Web%20App-GitHub%20Pages-228B22.svg)](https://avery11111101.github.io/Block_Blast_Assistant/)
 
 專為 8×8 方塊消除遊戲（Block Blast 類型）打造的**純 Rust 獨立輔助指引視窗**（零 Python／OpenCV 外部依賴，可編譯為單一 Windows 執行檔）。針對手機螢幕鏡像（`scrcpy`、投影軟體、模擬器）可能出現的低畫質、模糊或花紋背景畫面進行視覺抗干擾設計，並以「極限高分／維持 Combo 連消」為核心策略，即時計算下方三塊待放方塊的最佳放置順序與位置。
 
@@ -46,11 +47,13 @@ cargo run --release
 
 ### 方式三：線上網頁版（GitHub Pages，免安裝）
 
+👉 **立即開啟線上網頁版：<https://avery11111101.github.io/Block_Blast_Assistant/>**
+
 若不需即時螢幕擷取、僅需透過截圖辨識計算最佳步數，可直接使用純前端網頁版（所有影像辨識與求解運算皆在瀏覽器本機完成，不上傳圖片）：
 
-- 支援拖放截圖、檔案選擇與 `Ctrl+V` 剪貼簿直接貼上截圖。
+- 支援拖放截圖、檔案選擇與 `Ctrl+V`／剪貼簿直接貼上截圖。
 - 支援在圖片上拖曳框選「8×8 棋盤」與「下方三個待放方塊區」，並保留點擊棋盤／5×5 編輯器手動修正功能。
-- GitHub 倉庫啟用 GitHub Pages（來源選擇 `GitHub Actions` 或 `main` 分支的 `/docs` 目錄）即可上線。
+- 若自行 Fork 本倉庫，啟用 GitHub Pages（來源選擇 `GitHub Actions` 或 `main` 分支的 `/docs` 目錄）即可部署自己的版本。
 
 ## 🚀 快速上手
 
@@ -63,6 +66,7 @@ cargo run --release
 
 ```text
 ├── .github/workflows/          # GitHub Actions 自動建置與發佈流程
+├── docs/                       # GitHub Pages 純前端網頁版（HTML/CSS/ES Modules）
 ├── Cargo.toml                  # Rust 專案與相依設定
 ├── src/
 │   ├── main.rs                 # Windows GUI 進入點（啟用 Per-Monitor DPI Awareness）
@@ -78,6 +82,9 @@ cargo run --release
 ```
 
 ## 📜 更新日誌 (Changelog)
+
+### v3.1.0
+- **新增 GitHub Pages 線上網頁版**：將 Bitboard 求解器與 CIE LAB 視覺引擎完整移植為純前端 ES Modules（`docs/`），支援瀏覽器本機截圖辨識、拖放／貼上圖片與手動修正，無需安裝即可使用。
 
 ### v3.0.0
 - **全專案純 Rust 重寫**：移除 Python 與 OpenCV 相依，改採 `eframe`/`egui` + `windows-sys` + 純 Rust 影像與 Bitboard 引擎，可編譯為單一高速 Windows 執行檔。
