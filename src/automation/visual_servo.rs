@@ -811,7 +811,11 @@ pub fn spawn_visual_auto_calibration(
                 adaptive_calibrate_colors(&board_img, &tray_img, last_colors.as_ref());
             last_colors = Some(colors);
             let detection = board_det.detect(&board_img, &colors);
-            let tray_shapes = block_det.detect_tray(&tray_img, &colors, board_region.width as f32 / 8.0);
+            let tray_shapes = block_det.detect_tray(
+                &tray_img,
+                &colors,
+                Some(board_region.width as f32 / 8.0),
+            );
 
             let Some(target) = pick_calibration_target(
                 &detection,
