@@ -3,6 +3,7 @@ name = "block-blast-assistant"
 version = "3.0.0"
 edition = "2021"
 description = "8x8 方塊消除（Block Blast）純 Rust 抗模糊視覺辨識與高分 Combo 指引助手"
+license = "GPL-3.0-only"
 
 [dependencies]
 eframe = "0.29"
