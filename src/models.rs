@@ -55,6 +55,10 @@ fn default_detect_hz() -> f32 {
     5.0
 }
 
+fn default_recalc_interval_sec() -> f32 {
+    3.0
+}
+
 /// CIE LAB 色彩校準參數（抵抗低畫質與偏色，數值採 OpenCV 8-bit 縮放慣例）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ColorCalibration {
@@ -92,6 +96,8 @@ pub struct CalibrationProfile {
     pub relative_to_window: bool,
     #[serde(default = "default_detect_hz")]
     pub detect_hz: f32,
+    #[serde(default = "default_recalc_interval_sec")]
+    pub recalc_interval_sec: f32,
     pub board_region: Region,
     pub tray_region: Region,
     #[serde(default)]

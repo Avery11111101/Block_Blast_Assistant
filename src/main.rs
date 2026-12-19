@@ -11,7 +11,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("8×8 方塊消除指引助手")
-            .with_inner_size([420.0, 725.0])
+            .with_inner_size([420.0, 750.0])
             .with_resizable(false)
             .with_always_on_top(),
         ..Default::default()

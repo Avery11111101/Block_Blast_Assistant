@@ -38,7 +38,9 @@ struct SharedRuntime {
     last_colors: Option<ColorCalibration>,
     auto_enabled: bool,
     detect_hz: f32,
+    recalc_interval_sec: f32,
     reset_stability: bool,
+    last_solve_at: Option<Instant>,
 }
 
 enum UiMessage {
@@ -67,6 +69,8 @@ pub struct AssistantApp {
     topmost: bool,
     auto_enabled: bool,
     detect_hz: f32,
+    auto_interval_sec: f32,
+    recalc_interval_sec: f32,
     selected_window: String,
     window_titles: Vec<String>,
     status_text: String,
@@ -94,6 +98,11 @@ impl AssistantApp {
 
         let profile = load_profile(None);
         let detect_hz = profile.as_ref().map_or(5.0, |p| p.detect_hz);
+        let auto_interval_sec = (1.0 / detect_hz.max(0.5)).clamp(0.1, 2.0);
+        let recalc_interval_sec = profile
+            .as_ref()
+            .map_or(3.0, |p| p.recalc_interval_sec)
+            .clamp(0.0, 15.0);
         let last_colors = profile.as_ref().map(|p| p.colors);
         let selected_window = profile
             .as_ref()
@@ -112,7 +121,9 @@ impl AssistantApp {
             last_colors,
             auto_enabled: false,
             detect_hz,
+            recalc_interval_sec,
             reset_stability: false,
+            last_solve_at: None,
         }));
         let busy = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -139,6 +150,8 @@ impl AssistantApp {
             topmost: true,
             auto_enabled: false,
             detect_hz,
+            auto_interval_sec,
+            recalc_interval_sec,
             selected_window,
             window_titles: Vec::new(),
             status_text,
@@ -175,6 +188,7 @@ impl AssistantApp {
             guard.profile = self.profile.clone();
             guard.auto_enabled = self.auto_enabled;
             guard.detect_hz = self.detect_hz;
+            guard.recalc_interval_sec = self.recalc_interval_sec;
             if reset_stability {
                 guard.reset_stability = true;
             }
@@ -221,6 +235,7 @@ impl AssistantApp {
 
         let selected_title = self.selected_window.clone();
         let detect_hz = self.detect_hz;
+        let recalc_interval_sec = self.recalc_interval_sec;
         let tx = self.ui_tx.clone();
         let repaint_ctx = ctx.clone();
 
@@ -255,6 +270,7 @@ impl AssistantApp {
                             window_title: Some(win.title),
                             relative_to_window: true,
                             detect_hz,
+                            recalc_interval_sec,
                             board_region: abs_board.offset(-win.region.left, -win.region.top),
                             tray_region: abs_tray.offset(-win.region.left, -win.region.top),
                             colors,
@@ -264,6 +280,7 @@ impl AssistantApp {
                             window_title: None,
                             relative_to_window: false,
                             detect_hz,
+                            recalc_interval_sec,
                             board_region: abs_board,
                             tray_region: abs_tray,
                             colors,
@@ -487,14 +504,15 @@ impl eframe::App for AssistantApp {
 
                         ui.add_space(6.0);
 
-                        // Row 3: 辨識頻率滑桿 (0.5 ~ 10.0 Hz)
+                        // Row 3: 自動追蹤秒數滑桿 (0.10 ~ 2.00 秒)
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("辨識頻率：").size(12.0).color(TEXT_MUTED));
-                            let slider = egui::Slider::new(&mut self.detect_hz, 0.5..=10.0)
-                                .step_by(0.5)
+                            ui.label(egui::RichText::new("自動追蹤：").size(12.0).color(TEXT_MUTED));
+                            let slider = egui::Slider::new(&mut self.auto_interval_sec, 0.1..=2.0)
+                                .step_by(0.05)
                                 .show_value(false);
                             if ui.add(slider).changed() {
-                                self.detect_hz = self.detect_hz.clamp(0.5, 10.0);
+                                self.auto_interval_sec = self.auto_interval_sec.clamp(0.1, 2.0);
+                                self.detect_hz = (1.0 / self.auto_interval_sec).clamp(0.5, 10.0);
                                 if let Some(ref mut p) = self.profile {
                                     p.detect_hz = self.detect_hz;
                                     self.pending_profile_save_at =
@@ -502,15 +520,47 @@ impl eframe::App for AssistantApp {
                                 }
                                 self.sync_shared(false);
                             }
-                            let interval = 1.0 / self.detect_hz.max(0.5);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "{:.1} Hz ({:.2}s)",
-                                        self.detect_hz, interval
-                                    ))
-                                    .strong()
-                                    .color(Color32::from_rgb(56, 189, 248)),
+                                    egui::RichText::new(format!("{:.2} 秒", self.auto_interval_sec))
+                                        .strong()
+                                        .color(Color32::from_rgb(56, 189, 248)),
+                                );
+                            });
+                        });
+
+                        ui.add_space(4.0);
+
+                        // Row 4: 定期重新計算秒數滑桿 (0.0 ~ 15.0 秒，預設 3.0 秒)
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("定期重算：")
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                            );
+                            let slider = egui::Slider::new(&mut self.recalc_interval_sec, 0.0..=15.0)
+                                .step_by(0.5)
+                                .show_value(false);
+                            if ui.add(slider).changed() {
+                                self.recalc_interval_sec =
+                                    self.recalc_interval_sec.clamp(0.0, 15.0);
+                                if let Some(ref mut p) = self.profile {
+                                    p.recalc_interval_sec = self.recalc_interval_sec;
+                                    self.pending_profile_save_at =
+                                        Some(Instant::now() + Duration::from_millis(400));
+                                }
+                                self.sync_shared(false);
+                            }
+                            let label_text = if self.recalc_interval_sec <= 0.0 {
+                                "關閉".to_string()
+                            } else {
+                                format!("{:.1} 秒", self.recalc_interval_sec)
+                            };
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(label_text)
+                                        .strong()
+                                        .color(Color32::from_rgb(74, 222, 128)),
                                 );
                             });
                         });
@@ -713,6 +763,9 @@ fn run_capture_and_solve(
         repaint_ctx.request_repaint();
     }
 
+    if let Ok(mut guard) = shared.lock() {
+        guard.last_solve_at = Some(Instant::now());
+    }
     busy.store(false, Ordering::Release);
 }
 
@@ -728,14 +781,28 @@ fn spawn_auto_monitor(
         let mut stability = FrameStabilityDetector::default();
 
         while !stop_flag.load(Ordering::Relaxed) {
-            let (auto_enabled, profile, detect_hz, should_reset) = {
+            let (
+                auto_enabled,
+                profile,
+                detect_hz,
+                recalc_interval_sec,
+                should_reset,
+                last_solve_at,
+            ) = {
                 let Ok(mut guard) = shared.lock() else {
                     thread::sleep(Duration::from_millis(150));
                     continue;
                 };
                 let reset = guard.reset_stability;
                 guard.reset_stability = false;
-                (guard.auto_enabled, guard.profile.clone(), guard.detect_hz, reset)
+                (
+                    guard.auto_enabled,
+                    guard.profile.clone(),
+                    guard.detect_hz,
+                    guard.recalc_interval_sec,
+                    reset,
+                    guard.last_solve_at,
+                )
             };
 
             if should_reset {
@@ -763,7 +830,13 @@ fn spawn_auto_monitor(
 
             if let Ok(probe) = capturer.capture_region(probe_reg) {
                 let (should_trigger, msg) = stability.update(&probe, None);
-                if should_trigger {
+                let is_stable_idle = matches!(msg, "畫面穩定（已同步）" | "畫面無明顯變化");
+                let periodic_due = is_stable_idle
+                    && recalc_interval_sec > 0.0
+                    && last_solve_at
+                        .is_some_and(|t| t.elapsed() >= Duration::from_secs_f32(recalc_interval_sec));
+
+                if should_trigger || periodic_due {
                     run_capture_and_solve(&shared, &busy, &tx, &repaint_ctx);
                 } else {
                     let _ = tx.send(UiMessage::Status(format!("自動追蹤：{msg}")));
