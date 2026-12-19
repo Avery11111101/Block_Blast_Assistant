@@ -703,7 +703,7 @@ impl AssistantApp {
 
     #[cfg(target_os = "macos")]
     fn start_visual_calibration(&mut self, ctx: &egui::Context) {
-        let Some(ref profile) = self.profile else {
+        let Some(profile_clone) = self.profile.clone() else {
             self.status_text = "缺少校準設定，無法啟動視覺自動校正".to_string();
             return;
         };
@@ -720,7 +720,6 @@ impl AssistantApp {
         self.visual_calib_phase = Some("正在啟動視覺閉迴路校正...".to_string());
         self.status_text = "🤖 視覺自動校正中（共 2 塊不同象限，按 Esc 可取消）...".to_string();
 
-        let profile_clone = profile.clone();
         let capturer = ScreenCapturer::new();
         let (board_region, tray_region) = capturer.resolve_regions(&profile_clone);
         let base_config = AutoDragConfig {

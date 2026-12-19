@@ -386,7 +386,6 @@ pub fn execute_plan_drag_with_tracking(
         let steps_n = config.drag_steps.clamp(8, 60);
         let step_ms = (config.duration_ms.max(80) / steps_n as u64).max(6);
         let mut last_x = sx;
-        let mut last_y = sy;
         let mut prev_ix = sx.round() as i64;
         let mut prev_iy = sy.round() as i64;
         let mut aborted = false;
@@ -397,7 +396,7 @@ pub fn execute_plan_drag_with_tracking(
         let nudge_iy = nudge_y.round() as i64;
         let nudge_dy = nudge_iy - prev_iy;
         post_mouse(K_CG_EVENT_LEFT_MOUSE_DRAGGED, sx, nudge_y, 0, nudge_dy, 1);
-        last_y = nudge_y;
+        let mut last_y = nudge_y;
         prev_iy = nudge_iy;
         let _ = sleep_interruptible(16, abort);
 
