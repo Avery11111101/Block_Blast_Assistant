@@ -3,3 +3,5 @@
 pub mod drag_debug;
 pub mod manual_trainer;
 pub mod mouse_drag;
+pub mod visual_servo;
+pub mod visual_tracker;

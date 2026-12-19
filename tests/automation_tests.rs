@@ -288,3 +288,120 @@ fn test_suggest_config_unblocks_offset_too_low_without_delta() {
     assert!(next_cfg.offset_cells_y > cfg.offset_cells_y);
     assert!(reason.contains("放太低"));
 }
+
+#[test]
+fn test_visual_tracker_dual_feature_detects_floating_block_and_preview() {
+    use block_blast_assistant::automation::visual_tracker::track_dragged_block;
+    use block_blast_assistant::models::ColorCalibration;
+    use block_blast_assistant::vision::img::BgrImage;
+
+    let size = 160usize; // 20px per cell
+    let mut base_data = vec![0u8; size * size * 3];
+    for px in base_data.chunks_exact_mut(3) {
+        px[0] = 55;
+        px[1] = 35;
+        px[2] = 25;
+    }
+    let baseline = BgrImage::from_raw(size, size, base_data.clone());
+
+    let mut curr_data = base_data;
+    // 在 (row=2..4, col=3..5) 繪製亮橘色 2×2 浮空方塊
+    for y in 40..80 {
+        for x in 60..100 {
+            let idx = (y * size + x) * 3;
+            curr_data[idx] = 40;
+            curr_data[idx + 1] = 165;
+            curr_data[idx + 2] = 245;
+        }
+    }
+    let current = BgrImage::from_raw(size, size, curr_data);
+    let shape = BlockShape::new("2x2", vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+    let colors = ColorCalibration::default();
+
+    let tracked = track_dragged_block(&baseline, &current, &shape, &colors)
+        .expect("should track floating 2x2 block");
+    assert!(tracked.dual_confirmed);
+    assert!((tracked.row_f - 2.0).abs() < 0.15);
+    assert!((tracked.col_f - 3.0).abs() < 0.15);
+    assert!(tracked.confidence > 0.75);
+}
+
+#[test]
+fn test_visual_tracker_returns_none_when_unchanged() {
+    use block_blast_assistant::automation::visual_tracker::track_dragged_block;
+    use block_blast_assistant::models::ColorCalibration;
+    use block_blast_assistant::vision::img::BgrImage;
+
+    let size = 160usize;
+    let data = vec![40u8; size * size * 3];
+    let img = BgrImage::from_raw(size, size, data);
+    let shape = BlockShape::new("1x2", vec![(0, 0), (0, 1)]);
+
+    assert!(track_dragged_block(&img, &img, &shape, &ColorCalibration::default()).is_none());
+}
+
+#[test]
+fn test_fit_servo_samples_recovers_gain_and_offset() {
+    use block_blast_assistant::automation::visual_tracker::{fit_servo_samples, ServoSample};
+
+    let true_gx = 1.52_f64;
+    let true_gy = 1.44_f64;
+    let true_off_cells = -2.1_f64;
+    let cell_h = 40.0_f64;
+    let start_x = 1000.0;
+    let start_y = 630.0;
+
+    let samples: Vec<ServoSample> = [
+        (0.0, -120.0, 1.0),
+        (50.0, -160.0, 1.0),
+        (-40.0, -210.0, 1.0),
+        (80.0, -240.0, 3.0),
+    ]
+    .into_iter()
+    .map(|(dx, dy, weight)| ServoSample {
+        start_x,
+        start_y,
+        cursor_x: start_x + dx,
+        cursor_y: start_y + dy,
+        block_center_x: start_x + true_gx * dx,
+        block_center_y: start_y + true_off_cells * cell_h + true_gy * dy,
+        cell_h,
+        weight,
+    })
+    .collect();
+
+    let fitted = fit_servo_samples(&samples, AutoDragConfig::default()).expect("should fit");
+    assert!((fitted.gain_x - true_gx as f32).abs() < 0.02);
+    assert!((fitted.gain_y - true_gy as f32).abs() < 0.02);
+    assert!((fitted.offset_cells_y - true_off_cells as f32).abs() < 0.02);
+}
+
+#[test]
+fn test_pick_calibration_target_selects_distinct_quadrants() {
+    use block_blast_assistant::automation::visual_servo::pick_calibration_target;
+    use block_blast_assistant::models::BoardDetection;
+
+    let board = BoardDetection::empty();
+    let board_reg = Region::new(100, 100, 320, 320);
+    let tray_reg = Region::new(100, 450, 320, 100);
+    let shapes = [
+        Some(BlockShape::new("2x2", vec![(0, 0), (0, 1), (1, 0), (1, 1)])),
+        Some(BlockShape::new("1x2", vec![(0, 0), (0, 1)])),
+        None,
+    ];
+
+    let first = pick_calibration_target(&board, &shapes, board_reg, tray_reg, &[], None)
+        .expect("should pick first target");
+    let second = pick_calibration_target(
+        &board,
+        &shapes,
+        board_reg,
+        tray_reg,
+        &[first.slot_index],
+        Some(first.quadrant),
+    )
+    .expect("should pick second target");
+
+    assert_ne!(first.slot_index, second.slot_index);
+    assert_ne!(first.quadrant, second.quadrant);
+}

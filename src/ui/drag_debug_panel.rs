@@ -7,6 +7,8 @@ use crate::automation::drag_debug::{
 };
 use crate::automation::manual_trainer::{ManualDragSample, ManualTrainingTarget};
 use crate::automation::mouse_drag::AutoDragConfig;
+use crate::automation::visual_servo::CalibrationTarget;
+use crate::models::DragMode;
 
 const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 
@@ -17,9 +19,12 @@ pub enum DragDebugAction {
     ExportReport,
     CopyReport,
     RevealExportPath,
+    StartVisualCalibration,
+    CancelVisualCalibration,
     StartManualTraining,
     CancelManualTraining,
     ApplyManualTraining,
+    DragModeChanged(DragMode),
     TagSession {
         session_id: u64,
         tag: DragOutcomeTag,
@@ -28,6 +33,15 @@ pub enum DragDebugAction {
         config: AutoDragConfig,
         reason: String,
     },
+}
+
+/// 視覺自動校正面板所需的唯讀顯示快照。
+pub struct VisualCalibView<'a> {
+    pub active: bool,
+    pub completed: usize,
+    pub total: usize,
+    pub current_target: Option<&'a CalibrationTarget>,
+    pub phase_message: Option<&'a str>,
 }
 
 /// 人工拖曳訓練面板所需的唯讀顯示快照。
@@ -45,12 +59,14 @@ pub fn draw_drag_debug_panel(
     ui: &mut egui::Ui,
     drag_debug_enabled: &mut bool,
     drag_pre_focus_click: &mut bool,
+    drag_mode: &mut DragMode,
     can_run_step: bool,
     can_train_manual: bool,
     is_dragging: bool,
     sessions: &[DragSessionDebugRecord],
     current_config: AutoDragConfig,
     last_export_path: Option<&str>,
+    visual_calib: VisualCalibView<'_>,
     training: ManualTrainingView<'_>,
 ) -> DragDebugAction {
     let mut action = DragDebugAction::None;
@@ -65,6 +81,33 @@ pub fn draw_drag_debug_panel(
     .default_open(true)
     .show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("拖曳模式：").size(11.5).color(TEXT_MUTED));
+            let prev_mode = *drag_mode;
+            if ui
+                .selectable_label(
+                    *drag_mode == DragMode::FastOpenLoop,
+                    egui::RichText::new(DragMode::FastOpenLoop.label()).size(11.0),
+                )
+                .clicked()
+            {
+                *drag_mode = DragMode::FastOpenLoop;
+            }
+            if ui
+                .selectable_label(
+                    *drag_mode == DragMode::VisualClosedLoop,
+                    egui::RichText::new(DragMode::VisualClosedLoop.label()).size(11.0),
+                )
+                .on_hover_text("拖曳中即時追蹤浮空方塊、棋盤邊晃動量測並連續 2 幀對齊才放開")
+                .clicked()
+            {
+                *drag_mode = DragMode::VisualClosedLoop;
+            }
+            if *drag_mode != prev_mode {
+                action = DragDebugAction::DragModeChanged(*drag_mode);
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(
                 drag_debug_enabled,
                 egui::RichText::new("啟用視覺驗證與 Log 紀錄").size(11.5),
@@ -76,14 +119,50 @@ pub fn draw_drag_debug_panel(
         });
 
         ui.horizontal_wrapped(|ui| {
+            let calib_text = if visual_calib.active {
+                format!("🤖 校正中 ({}/{})", visual_calib.completed, visual_calib.total)
+            } else {
+                "🤖 視覺自動校正 (2塊)".to_string()
+            };
+            let calib_btn = egui::Button::new(
+                egui::RichText::new(calib_text)
+                    .size(11.5)
+                    .color(Color32::WHITE),
+            )
+            .fill(if visual_calib.active {
+                Color32::from_rgb(14, 116, 144)
+            } else {
+                Color32::from_rgb(13, 148, 136)
+            });
+            if !visual_calib.active {
+                if ui
+                    .add_enabled(
+                        can_train_manual && !is_dragging && !training.active,
+                        calib_btn,
+                    )
+                    .on_hover_text("全自動抓取並晃動對齊 2 塊不同象限方塊，落地驗證後自動擬合倍率與偏移")
+                    .clicked()
+                {
+                    action = DragDebugAction::StartVisualCalibration;
+                }
+            } else {
+                ui.add_enabled(false, calib_btn);
+                if ui
+                    .button(egui::RichText::new("❌ 取消校正 (Esc)").size(11.0))
+                    .clicked()
+                {
+                    action = DragDebugAction::CancelVisualCalibration;
+                }
+            }
+
             let train_btn_text = if training.active {
                 format!(
-                    "🎓 訓練中 ({}/{})",
+                    "🎓 範例中 ({}/{})",
                     training.samples.len(),
                     training.target_count
                 )
             } else {
-                "🎓 人工拖曳訓練 (3次)".to_string()
+                "🎓 範例拖曳 (3次)".to_string()
             };
             let train_btn = egui::Button::new(
                 egui::RichText::new(train_btn_text)
@@ -97,8 +176,11 @@ pub fn draw_drag_debug_panel(
             });
             if !training.active {
                 if ui
-                    .add_enabled(can_train_manual && !is_dragging, train_btn)
-                    .on_hover_text("由你親自把方塊拖曳到指定棋盤位置 3 次，系統自動量測手指偏移與長壓時間")
+                    .add_enabled(
+                        can_train_manual && !is_dragging && !visual_calib.active,
+                        train_btn,
+                    )
+                    .on_hover_text("由你親自把方塊拖曳到指定棋盤位置 3 次作為範例，系統自動量測偏移與倍率")
                     .clicked()
                 {
                     action = DragDebugAction::StartManualTraining;
@@ -131,7 +213,10 @@ pub fn draw_drag_debug_panel(
             )
             .fill(Color32::from_rgb(3, 105, 161));
             if ui
-                .add_enabled(can_run_step && !is_dragging && !training.active, test_btn)
+                .add_enabled(
+                    can_run_step && !is_dragging && !training.active && !visual_calib.active,
+                    test_btn,
+                )
                 .clicked()
             {
                 action = DragDebugAction::RunSingleStepTest;
@@ -163,6 +248,39 @@ pub fn draw_drag_debug_panel(
                 action = DragDebugAction::CopyReport;
             }
         });
+
+        if visual_calib.active {
+            ui.add_space(4.0);
+            egui::Frame::none()
+                .fill(Color32::from_rgb(19, 44, 56))
+                .rounding(Rounding::same(4.0))
+                .inner_margin(egui::Margin::same(6.0))
+                .show(ui, |ui| {
+                    if let Some(t) = visual_calib.current_target {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "🤖 視覺自動校正 {}/{}：槽位 {} ({}) → 目標格 (第 {} 列, 第 {} 欄)",
+                                (visual_calib.completed + 1).min(visual_calib.total),
+                                visual_calib.total,
+                                t.slot_index + 1,
+                                t.shape.name,
+                                t.target_row + 1,
+                                t.target_col + 1,
+                            ))
+                            .size(11.5)
+                            .strong()
+                            .color(Color32::from_rgb(103, 232, 249)),
+                        );
+                    }
+                    if let Some(msg) = visual_calib.phase_message {
+                        ui.label(
+                            egui::RichText::new(msg)
+                                .size(11.0)
+                                .color(Color32::from_rgb(226, 232, 240)),
+                        );
+                    }
+                });
+        }
 
         if training.active {
             ui.add_space(4.0);

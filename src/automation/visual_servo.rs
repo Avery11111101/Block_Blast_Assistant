@@ -1,0 +1,854 @@
+//! 視覺閉迴路拖曳控制器與 2 塊自動校正流程。
+//!
+//! 全自動從下方槽位抓取方塊、推進至棋盤邊緣後進行微幅晃動量測位移倍率，
+//! 再逐格視覺逼近目標格，連續 2 幀對齊（誤差 ≤ 0.25 格）才放開並做落地驗證。
+
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::Ordering;
+#[cfg(target_os = "macos")]
+use std::thread;
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
+
+use crate::automation::drag_debug::DragStepDebugRecord;
+use crate::automation::mouse_drag::AutoDragConfig;
+#[cfg(target_os = "macos")]
+use crate::automation::visual_tracker::{fit_servo_samples, track_dragged_block};
+use crate::automation::visual_tracker::ServoSample;
+use crate::models::{BlockShape, BoardDetection, CalibrationProfile, PlacementStep, Region};
+
+/// 單次視覺自動校正挑選的目標位置。
+#[derive(Debug, Clone)]
+pub struct CalibrationTarget {
+    pub slot_index: usize,
+    pub shape: BlockShape,
+    pub target_row: usize,
+    pub target_col: usize,
+    pub board_region: Region,
+    pub tray_region: Region,
+    /// 所屬棋盤象限 `(is_bottom_half, is_right_half)`，用於確保兩次校正分散在不同象限。
+    pub quadrant: (bool, bool),
+}
+
+impl CalibrationTarget {
+    pub fn to_placement_step(&self) -> PlacementStep {
+        PlacementStep {
+            slot_index: self.slot_index as i32,
+            shape: self.shape.clone(),
+            row: self.target_row,
+            col: self.target_col,
+            cleared_rows: Vec::new(),
+            cleared_cols: Vec::new(),
+            board_before: 0,
+            board_after: 0,
+        }
+    }
+}
+
+/// 視覺自動校正回傳給 UI 的即時事件。
+#[derive(Debug, Clone)]
+pub enum VisualCalibEvent {
+    TargetSelected {
+        index: usize,
+        total: usize,
+        target: CalibrationTarget,
+    },
+    PhaseUpdate {
+        index: usize,
+        total: usize,
+        message: String,
+    },
+    StepSucceeded {
+        completed: usize,
+        total: usize,
+        detail: String,
+    },
+    Completed {
+        config: AutoDragConfig,
+        samples_count: usize,
+        summary: String,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+/// 單塊視覺閉迴路拖曳的執行結果。
+pub struct VisualServoStepResult {
+    pub debug_record: DragStepDebugRecord,
+    pub samples: Vec<ServoSample>,
+    pub matched_expected: bool,
+    pub failure_reason: Option<String>,
+}
+
+/// 挑選最適合視覺自動校正的合法位置（優先不消排，並強制與上一塊不同象限）。
+pub fn pick_calibration_target(
+    detection: &BoardDetection,
+    tray_shapes: &[Option<BlockShape>; 3],
+    board_region: Region,
+    tray_region: Region,
+    excluded_slots: &[usize],
+    prev_quadrant: Option<(bool, bool)>,
+) -> Option<CalibrationTarget> {
+    use crate::solver::bitboard::{apply_move, can_place, shape_placements};
+
+    let board_bits = detection.to_bitboard();
+    let mut best: Option<(i32, CalibrationTarget)> = None;
+
+    for slot_idx in 0..3 {
+        if excluded_slots.contains(&slot_idx) {
+            continue;
+        }
+        let Some(ref shape) = tray_shapes[slot_idx] else {
+            continue;
+        };
+        if shape.size() == 0 {
+            continue;
+        }
+        let sh = shape.height().max(1) as f64;
+        let sw = shape.width().max(1) as f64;
+
+        for (row, col, mask) in shape_placements(shape) {
+            if !can_place(board_bits, mask) {
+                continue;
+            }
+            let (_, cleared_r, cleared_c) = apply_move(board_bits, mask);
+            let clears = (cleared_r.len() + cleared_c.len()) as i32;
+
+            let center_r = row as f64 + sh * 0.5;
+            let center_c = col as f64 + sw * 0.5;
+            let quadrant = (center_r >= 4.0, center_c >= 4.0);
+
+            let quadrant_bonus = match prev_quadrant {
+                None => 0,
+                Some((pr, pc)) if quadrant.0 != pr && quadrant.1 != pc => 400,
+                Some((pr, pc)) if quadrant.0 != pr || quadrant.1 != pc => 200,
+                Some(_) => -200,
+            };
+
+            // 偏好距離中心適中、非最貼邊（預留晃動空間）的格子
+            let dist_center = ((center_r - 4.0).abs() + (center_c - 4.0).abs()) * 12.0;
+            let ideal_dist_bonus = (36.0 - (dist_center - 28.0).abs()) as i32;
+            let score = -(clears * 1000) + quadrant_bonus + ideal_dist_bonus;
+
+            let candidate = CalibrationTarget {
+                slot_index: slot_idx,
+                shape: shape.clone(),
+                target_row: row,
+                target_col: col,
+                board_region,
+                tray_region,
+                quadrant,
+            };
+
+            if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                best = Some((score, candidate));
+            }
+        }
+    }
+
+    best.map(|(_, t)| t)
+}
+
+/// 在 macOS 上執行單塊「視覺閉迴路」自動拖曳：
+/// 抓取 → 推進棋盤 → 邊緣晃動量測 gain → 逐格逼近 → 連續 2 幀誤差 ≤ 0.25 格才放開 → 落地驗證。
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_visual_servo_drag_step(
+    profile: &CalibrationProfile,
+    board_region: Region,
+    tray_region: Region,
+    step_index: usize,
+    step: &PlacementStep,
+    config: AutoDragConfig,
+    pre_focus_click: bool,
+    abort: &AtomicBool,
+    mut on_phase: impl FnMut(&str),
+) -> VisualServoStepResult {
+    use std::ffi::c_void;
+
+    use crate::automation::drag_debug::{analyze_board_delta, compute_tray_slot_energy};
+    use crate::capture::screen_capture::ScreenCapturer;
+    use crate::vision::board_detector::BoardDetector;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceCreate(state_id: u32) -> *const c_void;
+        fn CGEventCreateMouseEvent(
+            source: *const c_void,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> *const c_void;
+        fn CGEventSetIntegerValueField(event: *const c_void, field: u32, value: i64);
+        fn CGEventPost(tap: u32, event: *const c_void);
+        fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+    }
+
+    const K_CG_EVENT_SOURCE_STATE_HID: u32 = 1;
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+    const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
+
+    let slot_idx = step.slot_index.clamp(0, 2) as usize;
+    let slot_w = tray_region.width.max(1) as f64 / 3.0;
+    let start_x = tray_region.left as f64 + (slot_idx as f64 + 0.5) * slot_w;
+    let start_y = tray_region.top as f64 + tray_region.height.max(1) as f64 * 0.5;
+    let cell_w = board_region.width.max(1) as f64 / 8.0;
+    let cell_h = board_region.height.max(1) as f64 / 8.0;
+    let shape_w = step.shape.width().max(1) as f64;
+    let shape_h = step.shape.height().max(1) as f64;
+    let goal_cx = board_region.left as f64 + (step.col as f64 + shape_w * 0.5) * cell_w;
+    let goal_cy = board_region.top as f64 + (step.row as f64 + shape_h * 0.5) * cell_h;
+
+    let make_empty_record = |tx: f64, ty: f64, aborted: bool| DragStepDebugRecord {
+        step_index,
+        slot_index: slot_idx,
+        shape_name: step.shape.name.clone(),
+        target_row: step.row,
+        target_col: step.col,
+        start_x,
+        start_y,
+        target_x: tx,
+        target_y: ty,
+        pre_focus_clicked: pre_focus_click,
+        move_ms: 0,
+        down_hold_ms: 0,
+        drag_ms: 0,
+        settle_ms: 0,
+        drag_steps: 0,
+        aborted,
+        pre_tray_slot_energy: None,
+        post_tray_slot_energy: None,
+        tray_emptied: None,
+        pre_board_occupied: None,
+        post_board_occupied: None,
+        added_board_cells: Vec::new(),
+        estimated_delta_row: None,
+        estimated_delta_col: None,
+    };
+
+    let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID) };
+    if source.is_null() {
+        return VisualServoStepResult {
+            debug_record: make_empty_record(start_x, start_y, true),
+            samples: Vec::new(),
+            matched_expected: false,
+            failure_reason: Some("無法建立 macOS 滑鼠事件來源，請確認輔助使用權限".to_string()),
+        };
+    }
+
+    let post_mouse = |event_type: u32, x: f64, y: f64, dx: i64, dy: i64, click_state: i64| unsafe {
+        let ev = CGEventCreateMouseEvent(
+            source,
+            event_type,
+            CGPoint { x, y },
+            K_CG_MOUSE_BUTTON_LEFT,
+        );
+        if !ev.is_null() {
+            if click_state > 0 {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
+            }
+            if dx != 0 || dy != 0 {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
+            }
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev);
+        }
+    };
+
+    let warp_and_move = |x: f64, y: f64| unsafe {
+        let _ = CGWarpMouseCursorPosition(CGPoint { x, y });
+        post_mouse(K_CG_EVENT_MOUSE_MOVED, x, y, 0, 0, 0);
+    };
+
+    let sleep_chk = |ms: u64| -> bool {
+        let mut elapsed = 0u64;
+        while elapsed < ms {
+            if abort.load(Ordering::Relaxed) {
+                return false;
+            }
+            let chunk = (ms - elapsed).min(20);
+            thread::sleep(Duration::from_millis(chunk));
+            elapsed += chunk;
+        }
+        !abort.load(Ordering::Relaxed)
+    };
+
+    let capturer = ScreenCapturer::new();
+    let detector = BoardDetector::default();
+
+    on_phase("擷取基準棋盤...");
+    let Ok((baseline_board, baseline_tray)) = capturer.capture_game_pair(profile, 1) else {
+        unsafe { CFRelease(source) };
+        return VisualServoStepResult {
+            debug_record: make_empty_record(start_x, start_y, true),
+            samples: Vec::new(),
+            matched_expected: false,
+            failure_reason: Some("無法擷取拖曳前基準畫面".to_string()),
+        };
+    };
+    let pre_det = detector.detect(&baseline_board, &profile.colors);
+    let pre_energy = compute_tray_slot_energy(&baseline_tray, slot_idx);
+
+    if pre_focus_click {
+        let fx = board_region.left as f64 + board_region.width as f64 * 0.5;
+        let fy = (board_region.top as f64 - 8.0).max(4.0);
+        warp_and_move(fx, fy);
+        let _ = sleep_chk(25);
+        post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, fx, fy, 0, 0, 1);
+        let _ = sleep_chk(25);
+        post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, fx, fy, 0, 0, 1);
+        let _ = sleep_chk(90);
+    }
+
+    // 1. 移至槽位中心並長壓抓取
+    on_phase("前往槽位抓取方塊...");
+    let t_move = Instant::now();
+    warp_and_move(start_x, start_y);
+    let _ = sleep_chk(40);
+    let move_ms = t_move.elapsed().as_millis() as u64;
+
+    let t_hold = Instant::now();
+    post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, start_x, start_y, 0, 0, 1);
+    if !sleep_chk(config.hold_ms.max(60)) {
+        post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, start_x, start_y, 0, 0, 1);
+        unsafe { CFRelease(source) };
+        return VisualServoStepResult {
+            debug_record: make_empty_record(start_x, start_y, true),
+            samples: Vec::new(),
+            matched_expected: false,
+            failure_reason: Some("使用者已取消".to_string()),
+        };
+    }
+    let down_hold_ms = t_hold.elapsed().as_millis() as u64;
+
+    let mut cur_x = start_x;
+    let mut cur_y = start_y;
+    let mut prev_ix = cur_x.round() as i64;
+    let mut prev_iy = cur_y.round() as i64;
+    let mut drag_steps = 0usize;
+    let mut samples = Vec::new();
+    let t_drag = Instant::now();
+    let timeout = Duration::from_secs(8);
+
+    let drag_to = |nx: f64,
+                   ny: f64,
+                   cur_x: &mut f64,
+                   cur_y: &mut f64,
+                   prev_ix: &mut i64,
+                   prev_iy: &mut i64,
+                   drag_steps: &mut usize| {
+        let clamped_x = nx.clamp(
+            board_region.left as f64 - cell_w,
+            board_region.left as f64 + board_region.width as f64 + cell_w,
+        );
+        let clamped_y = ny.clamp(
+            board_region.top as f64 - cell_h * 0.5,
+            tray_region.top as f64 + tray_region.height as f64,
+        );
+        let sub_steps = 3usize;
+        for s in 1..=sub_steps {
+            let t = s as f64 / sub_steps as f64;
+            let px = *cur_x + (clamped_x - *cur_x) * t;
+            let py = *cur_y + (clamped_y - *cur_y) * t;
+            let ix = px.round() as i64;
+            let iy = py.round() as i64;
+            post_mouse(
+                K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                px,
+                py,
+                ix - *prev_ix,
+                iy - *prev_iy,
+                1,
+            );
+            *prev_ix = ix;
+            *prev_iy = iy;
+            *drag_steps += 1;
+            thread::sleep(Duration::from_millis(8));
+        }
+        *cur_x = clamped_x;
+        *cur_y = clamped_y;
+    };
+
+    // 2. 緩步推進往棋盤邊緣，直到偵測到浮空方塊入盤
+    on_phase("推進至棋盤邊緣偵測浮空方塊...");
+    let mut found_state = None;
+    let probe_step_y = -(cell_h * 0.35).max(10.0);
+    let max_probe_y = board_region.top as f64 + board_region.height as f64 * 0.2;
+
+    while t_drag.elapsed() < timeout && !abort.load(Ordering::Relaxed) {
+        drag_to(
+            cur_x,
+            cur_y + probe_step_y,
+            &mut cur_x,
+            &mut cur_y,
+            &mut prev_ix,
+            &mut prev_iy,
+            &mut drag_steps,
+        );
+        if !sleep_chk(45) {
+            break;
+        }
+        if let Ok(curr_b) = capturer.capture_region(board_region) {
+            if let Some(st) = track_dragged_block(&baseline_board, &curr_b, &step.shape, &profile.colors) {
+                found_state = Some(st);
+                let (bcx, bcy) = st.screen_center(board_region);
+                samples.push(ServoSample {
+                    start_x,
+                    start_y,
+                    cursor_x: cur_x,
+                    cursor_y: cur_y,
+                    block_center_x: bcx,
+                    block_center_y: bcy,
+                    cell_h,
+                    weight: 0.8,
+                });
+                break;
+            }
+        }
+        if cur_y <= max_probe_y {
+            break;
+        }
+    }
+
+    let Some(mut last_state) = found_state else {
+        post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, cur_x, cur_y, 0, 0, 1);
+        unsafe { CFRelease(source) };
+        let reason = if abort.load(Ordering::Relaxed) {
+            "使用者已取消".to_string()
+        } else {
+            "推進至棋盤上方仍未偵測到浮空方塊（可能未抓起或辨識門檻過高）".to_string()
+        };
+        return VisualServoStepResult {
+            debug_record: make_empty_record(cur_x, cur_y, true),
+            samples,
+            matched_expected: false,
+            failure_reason: Some(reason),
+        };
+    };
+
+    // 3. 棋盤邊微幅晃動探測（估測當下實際水平與垂直倍率）
+    on_phase("棋盤邊微幅晃動量測移動倍率...");
+    let mut local_gx = config.gain_x.clamp(0.8, 2.2) as f64;
+    let mut local_gy = config.gain_y.clamp(0.8, 2.2) as f64;
+    let wiggle_px = 14.0_f64;
+    let (base_cx, base_cy) = last_state.screen_center(board_region);
+    let base_cursor_x = cur_x;
+    let base_cursor_y = cur_y;
+
+    for (wx, wy, is_x) in [
+        (base_cursor_x + wiggle_px, base_cursor_y, true),
+        (base_cursor_x - wiggle_px, base_cursor_y, true),
+        (base_cursor_x, base_cursor_y - wiggle_px, false),
+    ] {
+        if abort.load(Ordering::Relaxed) || t_drag.elapsed() >= timeout {
+            break;
+        }
+        drag_to(
+            wx,
+            wy,
+            &mut cur_x,
+            &mut cur_y,
+            &mut prev_ix,
+            &mut prev_iy,
+            &mut drag_steps,
+        );
+        if !sleep_chk(55) {
+            break;
+        }
+        if let Ok(curr_b) = capturer.capture_region(board_region) {
+            if let Some(st) = track_dragged_block(&baseline_board, &curr_b, &step.shape, &profile.colors) {
+                let (ncx, ncy) = st.screen_center(board_region);
+                samples.push(ServoSample {
+                    start_x,
+                    start_y,
+                    cursor_x: cur_x,
+                    cursor_y: cur_y,
+                    block_center_x: ncx,
+                    block_center_y: ncy,
+                    cell_h,
+                    weight: 1.0,
+                });
+                if is_x && (cur_x - base_cursor_x).abs() >= 6.0 {
+                    let est = (ncx - base_cx) / (cur_x - base_cursor_x);
+                    if est.is_finite() && (0.7..=2.5).contains(&est) {
+                        local_gx = local_gx * 0.5 + est.clamp(0.8, 2.2) * 0.5;
+                    }
+                } else if !is_x && (cur_y - base_cursor_y).abs() >= 6.0 {
+                    let est = (ncy - base_cy) / (cur_y - base_cursor_y);
+                    if est.is_finite() && (0.7..=2.5).contains(&est) {
+                        local_gy = local_gy * 0.5 + est.clamp(0.8, 2.2) * 0.5;
+                    }
+                }
+                last_state = st;
+            }
+        }
+    }
+
+    // 4. 逐格閉迴路逼近（連續 2 幀誤差 ≤ 0.25 格才放開）
+    on_phase("逐格閉迴路對齊目標格...");
+    let mut aligned_streak = 0usize;
+    let mut lost_streak = 0usize;
+    let max_step_px = 0.85_f64 * cell_h.max(cell_w);
+    let mut failed_reason: Option<String> = None;
+
+    while t_drag.elapsed() < timeout && !abort.load(Ordering::Relaxed) {
+        let (bcx, bcy) = last_state.screen_center(board_region);
+        let err_x = goal_cx - bcx;
+        let err_y = goal_cy - bcy;
+        let err_col = err_x / cell_w;
+        let err_row = err_y / cell_h;
+
+        let rounded_row = last_state.row_f.round() as i32;
+        let rounded_col = last_state.col_f.round() as i32;
+        let on_target_cell = rounded_row == step.row as i32 && rounded_col == step.col as i32;
+
+        if on_target_cell && err_row.abs() <= 0.25 && err_col.abs() <= 0.25 {
+            aligned_streak += 1;
+            on_phase(&format!("已對齊目標格 ({aligned_streak}/2 幀確認)..."));
+            if aligned_streak >= 2 {
+                break;
+            }
+            if !sleep_chk(45) {
+                break;
+            }
+        } else {
+            aligned_streak = 0;
+            let raw_dx = (err_x / local_gx) * 0.72;
+            let raw_dy = (err_y / local_gy) * 0.72;
+            let move_len = (raw_dx * raw_dx + raw_dy * raw_dy).sqrt();
+            let (step_dx, step_dy) = if move_len > max_step_px && move_len > 1e-6 {
+                let s = max_step_px / move_len;
+                (raw_dx * s, raw_dy * s)
+            } else {
+                (raw_dx, raw_dy)
+            };
+
+            drag_to(
+                cur_x + step_dx,
+                cur_y + step_dy,
+                &mut cur_x,
+                &mut cur_y,
+                &mut prev_ix,
+                &mut prev_iy,
+                &mut drag_steps,
+            );
+            if !sleep_chk(50) {
+                break;
+            }
+        }
+
+        if let Ok(curr_b) = capturer.capture_region(board_region) {
+            if let Some(st) = track_dragged_block(&baseline_board, &curr_b, &step.shape, &profile.colors) {
+                lost_streak = 0;
+                let (ncx, ncy) = st.screen_center(board_region);
+                samples.push(ServoSample {
+                    start_x,
+                    start_y,
+                    cursor_x: cur_x,
+                    cursor_y: cur_y,
+                    block_center_x: ncx,
+                    block_center_y: ncy,
+                    cell_h,
+                    weight: 0.9,
+                });
+                last_state = st;
+            } else {
+                lost_streak += 1;
+                if lost_streak >= 4 {
+                    failed_reason = Some("拖曳途中連續 4 幀遺失浮空方塊（可能已掉落）".to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    let drag_ms = t_drag.elapsed().as_millis() as u64;
+    if abort.load(Ordering::Relaxed) && failed_reason.is_none() {
+        failed_reason = Some("使用者已取消".to_string());
+    } else if aligned_streak < 2 && failed_reason.is_none() {
+        failed_reason = Some("對齊逾時（8 秒內未能連續 2 幀對齊目標格）".to_string());
+    }
+
+    let aborted = failed_reason.is_some();
+    let t_settle = Instant::now();
+    if !aborted {
+        let _ = sleep_chk(config.settle_ms.clamp(20, 300));
+    }
+    post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, cur_x, cur_y, 0, 0, 1);
+    let settle_ms = t_settle.elapsed().as_millis() as u64;
+    unsafe { CFRelease(source) };
+
+    if let Some(reason) = failed_reason {
+        let mut rec = make_empty_record(cur_x, cur_y, true);
+        rec.move_ms = move_ms;
+        rec.down_hold_ms = down_hold_ms;
+        rec.drag_ms = drag_ms;
+        rec.settle_ms = settle_ms;
+        rec.drag_steps = drag_steps;
+        rec.pre_tray_slot_energy = Some(pre_energy);
+        rec.pre_board_occupied = Some(pre_det.occupied_count());
+        return VisualServoStepResult {
+            debug_record: rec,
+            samples,
+            matched_expected: false,
+            failure_reason: Some(reason),
+        };
+    }
+
+    // 5. 落地驗證（比對新增格是否與預想位置 100% 一致）
+    on_phase("驗證落地結果是否與預想一致...");
+    let _ = sleep_chk(260);
+    let (post_energy, tray_emptied, post_occ, added_cells, d_row, d_col, matched) =
+        if let Ok((post_b, post_t)) = capturer.capture_game_pair(profile, 1) {
+            let post_det = detector.detect(&post_b, &profile.colors);
+            let pe = compute_tray_slot_energy(&post_t, slot_idx);
+            let emptied = pre_energy > 0.03 && pe < (pre_energy * 0.45);
+            let (added, dr, dc) =
+                analyze_board_delta(&pre_det, &post_det, step.row, step.col, &step.shape);
+            let exact_match = dr.is_some_and(|r| r.abs() < 0.05)
+                && dc.is_some_and(|c| c.abs() < 0.05)
+                && added.len() == step.shape.cells.len();
+            if exact_match {
+                samples.push(ServoSample {
+                    start_x,
+                    start_y,
+                    cursor_x: cur_x,
+                    cursor_y: cur_y,
+                    block_center_x: goal_cx,
+                    block_center_y: goal_cy,
+                    cell_h,
+                    weight: 3.0,
+                });
+            }
+            (
+                Some(pe),
+                Some(emptied),
+                Some(post_det.occupied_count()),
+                added,
+                dr,
+                dc,
+                exact_match,
+            )
+        } else {
+            (None, None, None, Vec::new(), None, None, false)
+        };
+
+    let failure_reason = if matched {
+        None
+    } else {
+        Some(format!(
+            "落地位置與預想不符（偏差 d_row={:?}, d_col={:?}）",
+            d_row, d_col
+        ))
+    };
+
+    VisualServoStepResult {
+        debug_record: DragStepDebugRecord {
+            step_index,
+            slot_index: slot_idx,
+            shape_name: step.shape.name.clone(),
+            target_row: step.row,
+            target_col: step.col,
+            start_x,
+            start_y,
+            target_x: cur_x,
+            target_y: cur_y,
+            pre_focus_clicked: pre_focus_click,
+            move_ms,
+            down_hold_ms,
+            drag_ms,
+            settle_ms,
+            drag_steps,
+            aborted: false,
+            pre_tray_slot_energy: Some(pre_energy),
+            post_tray_slot_energy: post_energy,
+            tray_emptied,
+            pre_board_occupied: Some(pre_det.occupied_count()),
+            post_board_occupied: post_occ,
+            added_board_cells: added_cells,
+            estimated_delta_row: d_row,
+            estimated_delta_col: d_col,
+        },
+        samples,
+        matched_expected: matched,
+        failure_reason,
+    }
+}
+
+/// 啟動 2 塊不同象限「視覺自動校正」背景執行緒（macOS）。
+#[cfg(target_os = "macos")]
+pub fn spawn_visual_auto_calibration(
+    profile: CalibrationProfile,
+    board_region: Region,
+    tray_region: Region,
+    base_config: AutoDragConfig,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<VisualCalibEvent>,
+) {
+    thread::spawn(move || {
+        use crate::capture::screen_capture::ScreenCapturer;
+        use crate::vision::block_detector::BlockDetector;
+        use crate::vision::board_detector::BoardDetector;
+        use crate::vision::color_model::adaptive_calibrate_colors;
+
+        let total = 2usize;
+        let capturer = ScreenCapturer::new();
+        let board_det = BoardDetector::default();
+        let block_det = BlockDetector::default();
+
+        let mut all_samples = Vec::new();
+        let mut prev_quadrant = None;
+        let mut excluded_slots = Vec::new();
+        let mut last_colors = Some(profile.colors);
+        let mut completed = 0usize;
+
+        while completed < total {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(VisualCalibEvent::Failed {
+                    reason: "已取消視覺自動校正".to_string(),
+                });
+                return;
+            }
+
+            let Ok((board_img, tray_img)) = capturer.capture_game_pair(&profile, 2) else {
+                let _ = tx.send(VisualCalibEvent::Failed {
+                    reason: "無法擷取棋盤與槽位畫面".to_string(),
+                });
+                return;
+            };
+            let colors =
+                adaptive_calibrate_colors(&board_img, &tray_img, last_colors.as_ref());
+            last_colors = Some(colors);
+            let detection = board_det.detect(&board_img, &colors);
+            let tray_shapes = block_det.detect_tray(&tray_img, &colors, board_region.width as f32 / 8.0);
+
+            let Some(target) = pick_calibration_target(
+                &detection,
+                &tray_shapes,
+                board_region,
+                tray_region,
+                &excluded_slots,
+                prev_quadrant,
+            ) else {
+                let _ = tx.send(VisualCalibEvent::Failed {
+                    reason: "找不到可放入不同象限的合法校正方塊".to_string(),
+                });
+                return;
+            };
+
+            let _ = tx.send(VisualCalibEvent::TargetSelected {
+                index: completed + 1,
+                total,
+                target: target.clone(),
+            });
+
+            let mut step_profile = profile.clone();
+            step_profile.colors = colors;
+            let step = target.to_placement_step();
+
+            let res = execute_visual_servo_drag_step(
+                &step_profile,
+                board_region,
+                tray_region,
+                completed,
+                &step,
+                base_config,
+                base_config.pre_focus_click && completed == 0,
+                &cancel,
+                |msg| {
+                    let _ = tx.send(VisualCalibEvent::PhaseUpdate {
+                        index: completed + 1,
+                        total,
+                        message: msg.to_string(),
+                    });
+                },
+            );
+
+            all_samples.extend(res.samples);
+
+            if !res.matched_expected {
+                let reason = res
+                    .failure_reason
+                    .unwrap_or_else(|| "視覺校正步驟未通過落地驗證".to_string());
+                let _ = tx.send(VisualCalibEvent::Failed { reason });
+                return;
+            }
+
+            completed += 1;
+            prev_quadrant = Some(target.quadrant);
+            excluded_slots.push(target.slot_index);
+
+            let _ = tx.send(VisualCalibEvent::StepSucceeded {
+                completed,
+                total,
+                detail: format!(
+                    "第 {completed}/{total} 塊 ({}) 精準落地於 ({}, {})",
+                    target.shape.name,
+                    target.target_row + 1,
+                    target.target_col + 1
+                ),
+            });
+
+            if completed < total {
+                thread::sleep(Duration::from_millis(base_config.step_pause_ms.max(260)));
+            }
+        }
+
+        if let Some(fitted) = fit_servo_samples(&all_samples, base_config) {
+            let summary = format!(
+                "已擬合 {} 筆樣本 → gain=({:.2}, {:.2}), offset_y={:+.2} 格",
+                all_samples.len(),
+                fitted.gain_x,
+                fitted.gain_y,
+                fitted.offset_cells_y
+            );
+            let _ = tx.send(VisualCalibEvent::Completed {
+                config: fitted,
+                samples_count: all_samples.len(),
+                summary,
+            });
+        } else {
+            let _ = tx.send(VisualCalibEvent::Failed {
+                reason: "樣本數不足，無法擬合校正參數".to_string(),
+            });
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn spawn_visual_auto_calibration(
+    _profile: CalibrationProfile,
+    _board_region: Region,
+    _tray_region: Region,
+    _base_config: AutoDragConfig,
+    _cancel: Arc<AtomicBool>,
+    tx: Sender<VisualCalibEvent>,
+) {
+    let _ = tx.send(VisualCalibEvent::Failed {
+        reason: "視覺自動校正目前僅支援 macOS（iPhone 鏡像）".to_string(),
+    });
+}

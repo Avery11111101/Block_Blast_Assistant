@@ -17,7 +17,7 @@ use crate::automation::drag_debug::{
 };
 #[cfg(target_os = "macos")]
 use crate::capture::screen_capture::ScreenCapturer;
-use crate::models::{CalibrationProfile, PlacementStep, Region, SolutionPlan};
+use crate::models::{CalibrationProfile, DragMode, PlacementStep, Region, SolutionPlan};
 #[cfg(target_os = "macos")]
 use crate::vision::board_detector::BoardDetector;
 
@@ -42,6 +42,8 @@ pub struct AutoDragConfig {
     pub drag_steps: usize,
     /// 到達目標座標後放開左鍵前的穩定停頓時間（毫秒）。
     pub settle_ms: u64,
+    /// 自動拖曳模式（快速盲拖或視覺閉迴路）。
+    pub mode: DragMode,
 }
 
 impl Default for AutoDragConfig {
@@ -56,6 +58,7 @@ impl Default for AutoDragConfig {
             pre_focus_click: true,
             drag_steps: 24,
             settle_ms: 90,
+            mode: DragMode::FastOpenLoop,
         }
     }
 }
@@ -140,6 +143,7 @@ pub fn execute_plan_drag(
         drag_offset_cells_y: config.offset_cells_y,
         drag_gain_x: config.gain_x,
         drag_gain_y: config.gain_y,
+        drag_mode: config.mode,
     };
     let session = execute_plan_drag_with_debug(
         &dummy_profile,
@@ -252,6 +256,34 @@ pub fn execute_plan_drag_with_debug(
     for (idx, step) in plan.steps.iter().take(total_planned_steps).enumerate() {
         if abort.load(Ordering::Relaxed) {
             break;
+        }
+
+        // 視覺閉迴路模式：邊看邊移動、棋盤邊晃動量測並連續 2 幀對齊才放開
+        if config.mode == DragMode::VisualClosedLoop {
+            let res = crate::automation::visual_servo::execute_visual_servo_drag_step(
+                profile,
+                board_region,
+                tray_region,
+                idx,
+                step,
+                config,
+                config.pre_focus_click && !pre_focus_done,
+                abort,
+                |_| {},
+            );
+            pre_focus_done = true;
+            if res.matched_expected || !res.debug_record.aborted {
+                completed += 1;
+            }
+            let failed_abort = res.debug_record.aborted;
+            step_records.push(res.debug_record);
+            if failed_abort {
+                break;
+            }
+            if idx + 1 < total_planned_steps && !sleep_interruptible(config.step_pause_ms, abort) {
+                break;
+            }
+            continue;
         }
 
         // 若啟用預先喚醒視窗，在第一步驟前輕點棋盤上方 8px 安全空白處

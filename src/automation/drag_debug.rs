@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::automation::mouse_drag::AutoDragConfig;
-use crate::models::{BlockShape, BoardDetection, Region};
+use crate::models::{BlockShape, BoardDetection, DragMode, Region};
 use crate::vision::img::BgrImage;
 
 /// 預設拖曳訓練 Debug Log 路徑（JSONL 格式，每行一筆執行紀錄）。
@@ -67,6 +67,8 @@ pub struct AutoDragConfigSnapshot {
     pub drag_steps: usize,
     pub settle_ms: u64,
     pub single_step_only: bool,
+    #[serde(default)]
+    pub drag_mode: DragMode,
 }
 
 impl AutoDragConfigSnapshot {
@@ -82,6 +84,7 @@ impl AutoDragConfigSnapshot {
             drag_steps: cfg.drag_steps,
             settle_ms: cfg.settle_ms,
             single_step_only,
+            drag_mode: cfg.mode,
         }
     }
 }
@@ -331,7 +334,8 @@ pub fn format_human_readable_report(sessions: &[DragSessionDebugRecord]) -> Stri
             s.tray_region.height
         ));
         out.push_str(&format!(
-            "參數：hold={}ms, drag={}ms, offset_y={:.2}格, gain=({:.2},{:.2}), pause={}ms, pre_focus={}, steps={}, settle={}ms, single_step={}\n",
+            "參數：mode={}, hold={}ms, drag={}ms, offset_y={:.2}格, gain=({:.2},{:.2}), pause={}ms, pre_focus={}, steps={}, settle={}ms, single_step={}\n",
+            s.config.drag_mode.label(),
             s.config.hold_ms,
             s.config.duration_ms,
             s.config.offset_cells_y,

@@ -26,6 +26,9 @@ use crate::automation::manual_trainer::{
 };
 use crate::automation::mouse_drag::{execute_plan_drag_with_debug, AutoDragConfig};
 #[cfg(target_os = "macos")]
+use crate::automation::visual_servo::spawn_visual_auto_calibration;
+use crate::automation::visual_servo::{CalibrationTarget, VisualCalibEvent};
+#[cfg(target_os = "macos")]
 use crate::capture::mac_permissions::{
     open_accessibility_settings, open_screen_recording_settings, request_accessibility_permission,
     request_screen_recording_permission,
@@ -36,14 +39,14 @@ use crate::capture::stability::FrameStabilityDetector;
 use crate::capture::window_tracker::{find_window_by_title, list_visible_windows};
 use crate::config::profile_store::{load_profile, save_profile};
 use crate::models::{
-    BlockShape, BoardDetection, CalibrationProfile, ColorCalibration, Region, SolutionPlan,
+    BlockShape, BoardDetection, CalibrationProfile, ColorCalibration, DragMode, Region,
+    SolutionPlan,
 };
 use crate::solver::search::BlockBlastSolver;
 use crate::ui::board_canvas::draw_board_canvas;
 #[cfg(target_os = "macos")]
-#[cfg(target_os = "macos")]
 use crate::ui::drag_debug_panel::{
-    draw_drag_debug_panel, DragDebugAction, ManualTrainingView,
+    draw_drag_debug_panel, DragDebugAction, ManualTrainingView, VisualCalibView,
 };
 use crate::ui::fonts::configure_chinese_fonts;
 use crate::ui::hotkey_listener::{start_hotkey_listener, HotkeyEvent};
@@ -95,6 +98,8 @@ enum UiMessage {
     },
     #[allow(dead_code)]
     ManualTrainEvent(ManualTrainEvent),
+    #[allow(dead_code)]
+    VisualCalibEvent(VisualCalibEvent),
 }
 
 /// 8×8 方塊消除獨立輔助視窗應用程式。
@@ -118,11 +123,24 @@ pub struct AssistantApp {
     drag_offset_cells_y: f32,
     drag_gain_x: f32,
     drag_gain_y: f32,
+    drag_mode: DragMode,
     drag_debug_enabled: bool,
     drag_pre_focus_click: bool,
     drag_sessions: Vec<DragSessionDebugRecord>,
     #[allow(dead_code)]
     last_export_path: Option<String>,
+    #[allow(dead_code)]
+    visual_calib_active: bool,
+    #[allow(dead_code)]
+    visual_calib_completed: usize,
+    #[allow(dead_code)]
+    visual_calib_total: usize,
+    #[allow(dead_code)]
+    visual_calib_target: Option<CalibrationTarget>,
+    #[allow(dead_code)]
+    visual_calib_phase: Option<String>,
+    #[allow(dead_code)]
+    visual_calib_cancel: Arc<AtomicBool>,
     #[allow(dead_code)]
     manual_training_active: bool,
     #[allow(dead_code)]
@@ -206,6 +224,7 @@ impl AssistantApp {
             .as_ref()
             .map_or(1.45, |p| p.drag_gain_y)
             .clamp(0.8, 2.2);
+        let drag_mode = profile.as_ref().map_or(DragMode::FastOpenLoop, |p| p.drag_mode);
         let last_colors = profile.as_ref().map(|p| p.colors);
         let selected_window = profile
             .as_ref()
@@ -270,10 +289,17 @@ impl AssistantApp {
             drag_offset_cells_y,
             drag_gain_x,
             drag_gain_y,
+            drag_mode,
             drag_debug_enabled: true,
             drag_pre_focus_click: true,
             drag_sessions: load_recent_drag_sessions(12, None),
             last_export_path: None,
+            visual_calib_active: false,
+            visual_calib_completed: 0,
+            visual_calib_total: 2,
+            visual_calib_target: None,
+            visual_calib_phase: None,
+            visual_calib_cancel: Arc::new(AtomicBool::new(false)),
             manual_training_active: false,
             manual_training_target_count: 3,
             manual_training_samples: Vec::new(),
@@ -424,6 +450,7 @@ impl AssistantApp {
             let drag_offset_cells_y = self.drag_offset_cells_y;
             let drag_gain_x = self.drag_gain_x;
             let drag_gain_y = self.drag_gain_y;
+            let drag_mode = self.drag_mode;
             let tx = self.ui_tx.clone();
             let repaint_ctx = ctx.clone();
 
@@ -447,6 +474,7 @@ impl AssistantApp {
                     drag_offset_cells_y,
                     drag_gain_x,
                     drag_gain_y,
+                    drag_mode,
                 );
 
                 let _ = tx.send(UiMessage::CalibrationDone {
@@ -495,6 +523,7 @@ impl AssistantApp {
             offset_cells_y: self.drag_offset_cells_y,
             gain_x: self.drag_gain_x,
             gain_y: self.drag_gain_y,
+            mode: self.drag_mode,
             ..AutoDragConfig::default()
         };
         config.pre_focus_click = self.drag_pre_focus_click;
@@ -631,6 +660,7 @@ impl AssistantApp {
             gain_x: self.drag_gain_x,
             gain_y: self.drag_gain_y,
             pre_focus_click: self.drag_pre_focus_click,
+            mode: self.drag_mode,
             ..AutoDragConfig::default()
         };
         if let Some((next, summary)) =
@@ -654,6 +684,75 @@ impl AssistantApp {
         } else {
             self.status_text = "尚無有效訓練樣本".to_string();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_visual_calibration(&mut self, ctx: &egui::Context) {
+        let Some(ref profile) = self.profile else {
+            self.status_text = "缺少校準設定，無法啟動視覺自動校正".to_string();
+            return;
+        };
+        if self.manual_training_active {
+            self.cancel_manual_training("切換至視覺自動校正");
+        }
+        self.visual_calib_cancel.store(true, Ordering::Release);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.visual_calib_cancel = Arc::clone(&cancel);
+        self.visual_calib_active = true;
+        self.visual_calib_completed = 0;
+        self.visual_calib_total = 2;
+        self.visual_calib_target = None;
+        self.visual_calib_phase = Some("正在啟動視覺閉迴路校正...".to_string());
+        self.status_text = "🤖 視覺自動校正中（共 2 塊不同象限，按 Esc 可取消）...".to_string();
+
+        let profile_clone = profile.clone();
+        let capturer = ScreenCapturer::new();
+        let (board_region, tray_region) = capturer.resolve_regions(&profile_clone);
+        let base_config = AutoDragConfig {
+            hold_ms: self.drag_hold_ms,
+            duration_ms: self.drag_duration_ms,
+            offset_cells_y: self.drag_offset_cells_y,
+            gain_x: self.drag_gain_x,
+            gain_y: self.drag_gain_y,
+            pre_focus_click: self.drag_pre_focus_click,
+            mode: DragMode::VisualClosedLoop,
+            ..AutoDragConfig::default()
+        };
+        let (vtx, vrx) = mpsc::channel();
+        let ui_tx = self.ui_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        spawn_visual_auto_calibration(
+            profile_clone,
+            board_region,
+            tray_region,
+            base_config,
+            cancel,
+            vtx,
+        );
+
+        thread::spawn(move || {
+            while let Ok(ev) = vrx.recv() {
+                let done = matches!(
+                    ev,
+                    VisualCalibEvent::Completed { .. } | VisualCalibEvent::Failed { .. }
+                );
+                let _ = ui_tx.send(UiMessage::VisualCalibEvent(ev));
+                repaint_ctx.request_repaint();
+                if done {
+                    break;
+                }
+            }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn cancel_visual_calibration(&mut self, msg: &str) {
+        self.visual_calib_cancel.store(true, Ordering::Release);
+        self.visual_calib_active = false;
+        self.visual_calib_target = None;
+        self.visual_calib_phase = None;
+        self.status_text = msg.to_string();
     }
 
     fn recompute_from_current_state(&mut self) {
@@ -694,7 +793,13 @@ impl AssistantApp {
                 HotkeyEvent::ToggleAuto => self.toggle_auto(),
                 HotkeyEvent::EmergencyStop => {
                     self.auto_play_abort.store(true, Ordering::Relaxed);
-                    if self.auto_play_enabled {
+                    self.visual_calib_cancel.store(true, Ordering::Relaxed);
+                    if self.visual_calib_active {
+                        self.visual_calib_active = false;
+                        self.visual_calib_target = None;
+                        self.visual_calib_phase = None;
+                        self.status_text = "⛔ 已透過 Esc 取消視覺自動校正".to_string();
+                    } else if self.auto_play_enabled {
                         self.auto_play_enabled = false;
                         self.status_text = "⛔ 已透過 Esc 緊急停止自動拖曳".to_string();
                     }
@@ -721,6 +826,7 @@ impl AssistantApp {
                     } else if self.auto_play_enabled
                         && has_plan
                         && !self.manual_training_active
+                        && !self.visual_calib_active
                         && !self.auto_play_running.load(Ordering::Acquire)
                     {
                         self.trigger_auto_drag(ctx, false);
@@ -764,6 +870,72 @@ impl AssistantApp {
                         }
                     }
                 }
+                UiMessage::VisualCalibEvent(ev) => match ev {
+                    VisualCalibEvent::TargetSelected {
+                        index,
+                        total,
+                        target,
+                    } => {
+                        if self.visual_calib_active {
+                            self.visual_calib_total = total;
+                            self.visual_calib_target = Some(target.clone());
+                            self.visual_calib_phase = Some(format!(
+                                "準備第 {index}/{total} 塊：槽位 {} ({})",
+                                target.slot_index + 1,
+                                target.shape.name
+                            ));
+                        }
+                    }
+                    VisualCalibEvent::PhaseUpdate {
+                        index,
+                        total,
+                        message,
+                    } => {
+                        if self.visual_calib_active {
+                            self.visual_calib_phase = Some(message.clone());
+                            self.status_text = format!("🤖 校正 {index}/{total}：{message}");
+                        }
+                    }
+                    VisualCalibEvent::StepSucceeded {
+                        completed,
+                        total,
+                        detail,
+                    } => {
+                        if self.visual_calib_active {
+                            self.visual_calib_completed = completed;
+                            self.visual_calib_total = total;
+                            self.visual_calib_phase = Some(detail.clone());
+                            self.status_text = format!("✅ {detail}");
+                        }
+                    }
+                    VisualCalibEvent::Completed {
+                        config,
+                        samples_count: _,
+                        summary,
+                    } => {
+                        self.visual_calib_active = false;
+                        self.visual_calib_target = None;
+                        self.visual_calib_phase = None;
+                        self.drag_gain_x = config.gain_x;
+                        self.drag_gain_y = config.gain_y;
+                        self.drag_offset_cells_y = config.offset_cells_y;
+                        if let Some(ref mut p) = self.profile {
+                            p.drag_gain_x = config.gain_x;
+                            p.drag_gain_y = config.gain_y;
+                            p.drag_offset_cells_y = config.offset_cells_y;
+                            self.pending_profile_save_at =
+                                Some(Instant::now() + Duration::from_millis(120));
+                        }
+                        self.status_text = format!("🎉 視覺自動校正完成！{summary}");
+                        self.trigger_manual_capture(ctx);
+                    }
+                    VisualCalibEvent::Failed { reason } => {
+                        self.visual_calib_active = false;
+                        self.visual_calib_target = None;
+                        self.visual_calib_phase = None;
+                        self.status_text = format!("⚠️ 視覺自動校正未完成：{reason}");
+                    }
+                },
                 UiMessage::AutoDragDone {
                     completed,
                     total,
@@ -1299,12 +1471,20 @@ impl eframe::App for AssistantApp {
                                 ui,
                                 &mut self.drag_debug_enabled,
                                 &mut self.drag_pre_focus_click,
+                                &mut self.drag_mode,
                                 self.plan.is_some() && self.profile.is_some(),
                                 can_train_manual,
                                 is_dragging,
                                 &self.drag_sessions,
                                 cur_cfg,
                                 self.last_export_path.as_deref(),
+                                VisualCalibView {
+                                    active: self.visual_calib_active,
+                                    completed: self.visual_calib_completed,
+                                    total: self.visual_calib_total,
+                                    current_target: self.visual_calib_target.as_ref(),
+                                    phase_message: self.visual_calib_phase.as_deref(),
+                                },
                                 ManualTrainingView {
                                     active: self.manual_training_active,
                                     target_count: self.manual_training_target_count,
@@ -1314,6 +1494,20 @@ impl eframe::App for AssistantApp {
                                 },
                             ) {
                                 DragDebugAction::None => {}
+                                DragDebugAction::StartVisualCalibration => {
+                                    self.start_visual_calibration(ctx);
+                                }
+                                DragDebugAction::CancelVisualCalibration => {
+                                    self.cancel_visual_calibration("已取消視覺自動校正");
+                                }
+                                DragDebugAction::DragModeChanged(mode) => {
+                                    if let Some(ref mut p) = self.profile {
+                                        p.drag_mode = mode;
+                                        self.pending_profile_save_at =
+                                            Some(Instant::now() + Duration::from_millis(120));
+                                    }
+                                    self.status_text = format!("已切換拖曳模式：{}", mode.label());
+                                }
                                 DragDebugAction::StartManualTraining => {
                                     self.start_manual_training(ctx);
                                 }
@@ -1475,9 +1669,14 @@ impl eframe::App for AssistantApp {
                 // 3. 互動式 8×8 棋盤畫布
                 let mut toggled_cell = None;
                 let training_overlay = self
-                    .manual_training_target
+                    .visual_calib_target
                     .as_ref()
-                    .map(|t| (t.target_row, t.target_col, &t.shape));
+                    .map(|t| (t.target_row, t.target_col, &t.shape))
+                    .or_else(|| {
+                        self.manual_training_target
+                            .as_ref()
+                            .map(|t| (t.target_row, t.target_col, &t.shape))
+                    });
                 ui.vertical_centered(|ui| {
                     toggled_cell = draw_board_canvas(
                         ui,
@@ -1551,6 +1750,7 @@ impl AssistantApp {
             let drag_offset_cells_y = self.drag_offset_cells_y;
             let drag_gain_x = self.drag_gain_x;
             let drag_gain_y = self.drag_gain_y;
+            let drag_mode = self.drag_mode;
             let tx = self.ui_tx.clone();
             let repaint_ctx = ctx.clone();
 
@@ -1567,6 +1767,7 @@ impl AssistantApp {
                     drag_offset_cells_y,
                     drag_gain_x,
                     drag_gain_y,
+                    drag_mode,
                 );
                 let _ = tx.send(UiMessage::CalibrationDone {
                     profile: new_profile,
@@ -1592,6 +1793,7 @@ fn build_calibrated_profile(
     drag_offset_cells_y: f32,
     drag_gain_x: f32,
     drag_gain_y: f32,
+    drag_mode: DragMode,
 ) -> Option<CalibrationProfile> {
     let (abs_board, abs_tray) = (board_reg?, tray_reg?);
     let capturer = ScreenCapturer::new();
@@ -1620,6 +1822,7 @@ fn build_calibrated_profile(
             drag_offset_cells_y,
             drag_gain_x,
             drag_gain_y,
+            drag_mode,
             board_region: abs_board.offset(-win.region.left, -win.region.top),
             tray_region: abs_tray.offset(-win.region.left, -win.region.top),
             colors,
@@ -1635,6 +1838,7 @@ fn build_calibrated_profile(
             drag_offset_cells_y,
             drag_gain_x,
             drag_gain_y,
+            drag_mode,
             board_region: abs_board,
             tray_region: abs_tray,
             colors,

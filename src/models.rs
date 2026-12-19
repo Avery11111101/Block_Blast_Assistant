@@ -79,6 +79,25 @@ fn default_drag_gain_y() -> f32 {
     1.45
 }
 
+/// 自動拖曳控制模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DragMode {
+    /// 快速盲拖（使用校準後的偏移與倍率參數單次平滑拖曳）。
+    #[default]
+    FastOpenLoop,
+    /// 視覺閉迴路精準拖曳（拖曳中即時追蹤、晃動估測並連續 2 幀對齊目標格才放開）。
+    VisualClosedLoop,
+}
+
+impl DragMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FastOpenLoop => "⚡ 快速盲拖",
+            Self::VisualClosedLoop => "👁 視覺閉迴路",
+        }
+    }
+}
+
 /// CIE LAB 色彩校準參數（抵抗低畫質與偏色，數值採 OpenCV 8-bit 縮放慣例）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ColorCalibration {
@@ -133,6 +152,9 @@ pub struct CalibrationProfile {
     /// 手機/iPhone 鏡像拖曳時的垂直位移放大倍率（>1 代表方塊比游標移動更快）。
     #[serde(default = "default_drag_gain_y")]
     pub drag_gain_y: f32,
+    /// 自動拖曳模式（快速盲拖或視覺閉迴路）。
+    #[serde(default)]
+    pub drag_mode: DragMode,
     pub board_region: Region,
     pub tray_region: Region,
     #[serde(default)]
