@@ -43,8 +43,28 @@ iconutil -c icns "$ICONSET_DIR" -o "${RESOURCES_DIR}/AppIcon.icns"
 test -s "${RESOURCES_DIR}/AppIcon.icns"
 touch "$APP_DIR"
 
-# 4. 進行 Ad-hoc 簽章（避免未簽章 Universal Binary 在部分 macOS 環境被直接拒載）
-codesign --force --deep --sign - "$APP_DIR" || true
+# 4. 程式碼簽章：有提供憑證身分時鎖定 Designated Requirement（保留跨版本 TCC 授權），否則回退 Ad-hoc
+if [[ -n "${MACOS_CODESIGN_IDENTITY:-}" ]]; then
+  BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${CONTENTS_DIR}/Info.plist" 2>/dev/null || echo 'io.github.avery11111101.block-blast-assistant')"
+  CODESIGN_ARGS=(--force --deep --sign "$MACOS_CODESIGN_IDENTITY" --timestamp=none)
+  if [[ -n "${MACOS_CODESIGN_KEYCHAIN:-}" ]]; then
+    CODESIGN_ARGS+=(--keychain "$MACOS_CODESIGN_KEYCHAIN")
+  fi
+  if [[ -n "${MACOS_CODESIGN_CERT_HASH:-}" ]]; then
+    CERT_HASH="$(echo "$MACOS_CODESIGN_CERT_HASH" | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+    REQ="=designated => identifier \"${BUNDLE_ID}\" and certificate leaf = H\"${CERT_HASH}\""
+    echo "使用固定憑證簽章並鎖定 Designated Requirement: ${REQ}"
+    CODESIGN_ARGS+=(-r "$REQ")
+  else
+    echo "使用固定憑證簽章（未指定 CERT_HASH，沿用預設 DR）"
+  fi
+  codesign "${CODESIGN_ARGS[@]}" "$APP_DIR"
+  codesign --verify --verbose=2 "$APP_DIR"
+  codesign --display -r - "$APP_DIR"
+else
+  echo "未提供 MACOS_CODESIGN_IDENTITY，改用 Ad-hoc 簽章（更新版本後 macOS 需重新授權）..."
+  codesign --force --deep --sign - "$APP_DIR" || true
+fi
 
 # 5. 將 SVG 背景圖轉為高解析度 PNG 並打包 DMG（左側 App、右側 Applications 捷徑）
 BG_PNG="${WORK_DIR}/dmg-background.png"

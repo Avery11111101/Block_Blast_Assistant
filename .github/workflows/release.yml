@@ -135,6 +135,51 @@ jobs:
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
 
+      - name: Import macOS Code Signing Certificate (optional)
+        env:
+          P12_B64: ${{ secrets.MACOS_CODESIGN_P12_BASE64 }}
+          P12_PASS: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD }}
+        run: |
+          if [[ -z "${P12_B64}" || -z "${P12_PASS}" ]]; then
+            echo "未偵測到 MACOS_CODESIGN_P12_BASE64 / MACOS_CODESIGN_P12_PASSWORD，將回退使用 Ad-hoc 簽章。"
+            exit 0
+          fi
+
+          P12_PATH="${RUNNER_TEMP}/codesign.p12"
+          CERT_PEM="${RUNNER_TEMP}/codesign-cert.pem"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+
+          printf '%s' "${P12_B64}" | tr -d '[:space:]' | base64 --decode > "${P12_PATH}"
+          chmod 600 "${P12_PATH}"
+
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${P12_PATH}" -k "${KEYCHAIN_PATH}" -P "${P12_PASS}" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+
+          # 將臨時 Keychain 加入搜尋清單（避免 codesign 找不到私鑰）
+          EXISTING_KEYCHAINS=$(security list-keychains -d user | tr -d '"' | awk '{$1=$1};1')
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" ${EXISTING_KEYCHAINS}
+
+          # 自 .p12 取出葉憑證 SHA-1 指紋（相容 OpenSSL 3 並避免未信任自簽憑證被 find-identity -v 濾除）
+          if ! openssl pkcs12 -in "${P12_PATH}" -passin env:P12_PASS -clcerts -nokeys -out "${CERT_PEM}" 2>/dev/null; then
+            openssl pkcs12 -legacy -in "${P12_PATH}" -passin env:P12_PASS -clcerts -nokeys -out "${CERT_PEM}"
+          fi
+          CERT_HASH=$(openssl x509 -in "${CERT_PEM}" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':' | tr '[:lower:]' '[:upper:]')
+          rm -f "${CERT_PEM}"
+
+          if [[ -z "${CERT_HASH}" ]]; then
+            echo "::error::無法自 MACOS_CODESIGN_P12_BASE64 解析憑證 SHA-1 指紋"
+            exit 1
+          fi
+
+          echo "MACOS_CODESIGN_IDENTITY=${CERT_HASH}" >> "$GITHUB_ENV"
+          echo "MACOS_CODESIGN_CERT_HASH=${CERT_HASH}" >> "$GITHUB_ENV"
+          echo "MACOS_CODESIGN_KEYCHAIN=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+          echo "已匯入簽章憑證至臨時 Keychain（SHA-1: ${CERT_HASH}）"
+
       - name: Package Universal .app & .dmg
         run: |
           chmod +x scripts/package_macos_dmg.sh
@@ -142,6 +187,14 @@ jobs:
             target/aarch64-apple-darwin/release/block-blast-assistant \
             target/x86_64-apple-darwin/release/block-blast-assistant \
             dist/block-blast-assistant-macos-universal.dmg
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/codesign.p12" "${RUNNER_TEMP}/codesign-cert.pem"
+          if [[ -f "${RUNNER_TEMP}/signing.keychain-db" ]]; then
+            security delete-keychain "${RUNNER_TEMP}/signing.keychain-db" || true
+          fi
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v6
