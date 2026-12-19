@@ -48,6 +48,31 @@ impl CalibrationTarget {
     }
 }
 
+/// 拖曳期間回傳給 UI 8×8 棋盤即時繪製的追蹤覆蓋層快照。
+#[derive(Debug, Clone)]
+pub struct VisualTrackOverlay {
+    /// 目前追蹤到的方塊左上角浮點列座標。
+    pub row_f: f64,
+    /// 目前追蹤到的方塊左上角浮點欄座標。
+    pub col_f: f64,
+    /// 追蹤到的包圍盒（棋盤格座標 `(r_min, c_min, r_max, c_max)`）。
+    pub bbox_cells: (f64, f64, f64, f64),
+    /// 實測浮空方塊相對於棋盤格的縮放倍率。
+    pub detected_scale: f64,
+    /// 目標放置格左上角列。
+    pub target_row: usize,
+    /// 目標放置格左上角欄。
+    pub target_col: usize,
+    /// 已知正在拖曳的方塊形狀。
+    pub shape: BlockShape,
+    /// 連續對齊幀數（0..=2）。
+    pub aligned_streak: usize,
+    /// 距離目標的誤差（格）：`(err_row, err_col)`。
+    pub err_cells: (f64, f64),
+    /// 即時狀態短文字。
+    pub status_text: String,
+}
+
 /// 視覺自動校正回傳給 UI 的即時事件。
 #[derive(Debug, Clone)]
 pub enum VisualCalibEvent {
@@ -61,6 +86,7 @@ pub enum VisualCalibEvent {
         total: usize,
         message: String,
     },
+    TrackUpdate(VisualTrackOverlay),
     StepSucceeded {
         completed: usize,
         total: usize,
@@ -167,6 +193,7 @@ pub fn execute_visual_servo_drag_step(
     pre_focus_click: bool,
     abort: &AtomicBool,
     mut on_phase: impl FnMut(&str),
+    mut on_track: impl FnMut(VisualTrackOverlay),
 ) -> VisualServoStepResult {
     use std::ffi::c_void;
 
@@ -416,6 +443,18 @@ pub fn execute_visual_servo_drag_step(
             if let Some(st) = track_dragged_block(&baseline_board, &curr_b, &step.shape, &profile.colors) {
                 found_state = Some(st);
                 let (bcx, bcy) = st.screen_center(board_region);
+                on_track(VisualTrackOverlay {
+                    row_f: st.row_f,
+                    col_f: st.col_f,
+                    bbox_cells: st.bbox_cells,
+                    detected_scale: st.detected_scale,
+                    target_row: step.row,
+                    target_col: step.col,
+                    shape: step.shape.clone(),
+                    aligned_streak: 0,
+                    err_cells: ((goal_cy - bcy) / cell_h, (goal_cx - bcx) / cell_w),
+                    status_text: format!("已偵測入盤｜縮放 {:.2}x", st.detected_scale),
+                });
                 samples.push(ServoSample {
                     start_x,
                     start_y,
@@ -482,6 +521,18 @@ pub fn execute_visual_servo_drag_step(
         if let Ok(curr_b) = capturer.capture_region(board_region) {
             if let Some(st) = track_dragged_block(&baseline_board, &curr_b, &step.shape, &profile.colors) {
                 let (ncx, ncy) = st.screen_center(board_region);
+                on_track(VisualTrackOverlay {
+                    row_f: st.row_f,
+                    col_f: st.col_f,
+                    bbox_cells: st.bbox_cells,
+                    detected_scale: st.detected_scale,
+                    target_row: step.row,
+                    target_col: step.col,
+                    shape: step.shape.clone(),
+                    aligned_streak: 0,
+                    err_cells: ((goal_cy - ncy) / cell_h, (goal_cx - ncx) / cell_w),
+                    status_text: format!("晃動量測倍率｜縮放 {:.2}x", st.detected_scale),
+                });
                 samples.push(ServoSample {
                     start_x,
                     start_y,
@@ -525,6 +576,22 @@ pub fn execute_visual_servo_drag_step(
         let rounded_row = last_state.row_f.round() as i32;
         let rounded_col = last_state.col_f.round() as i32;
         let on_target_cell = rounded_row == step.row as i32 && rounded_col == step.col as i32;
+
+        on_track(VisualTrackOverlay {
+            row_f: last_state.row_f,
+            col_f: last_state.col_f,
+            bbox_cells: last_state.bbox_cells,
+            detected_scale: last_state.detected_scale,
+            target_row: step.row,
+            target_col: step.col,
+            shape: step.shape.clone(),
+            aligned_streak,
+            err_cells: (err_row, err_col),
+            status_text: format!(
+                "追蹤中｜縮放 {:.2}x｜Δr={:+.2} Δc={:+.2}｜對齊 {}/2",
+                last_state.detected_scale, err_row, err_col, aligned_streak
+            ),
+        });
 
         if on_target_cell && err_row.abs() <= 0.25 && err_col.abs() <= 0.25 {
             aligned_streak += 1;
@@ -785,6 +852,9 @@ pub fn spawn_visual_auto_calibration(
                         total,
                         message: msg.to_string(),
                     });
+                },
+                |ov| {
+                    let _ = tx.send(VisualCalibEvent::TrackUpdate(ov));
                 },
             );
 

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 
+use crate::automation::visual_servo::VisualTrackOverlay;
 use crate::models::{BlockShape, BoardDetection, SolutionPlan};
 
 /// 三個步驟的高對比配色 `(填色, 邊框色, 文字色)`。
@@ -42,6 +43,7 @@ pub fn draw_board_canvas(
     view_mode: usize,
     cell_size: f32,
     training_target: Option<(usize, usize, &BlockShape)>,
+    live_track: Option<&VisualTrackOverlay>,
 ) -> Option<(usize, usize)> {
     let pad = 10.0;
     let total = pad * 2.0 + cell_size * 8.0;
@@ -111,6 +113,11 @@ pub fn draw_board_canvas(
         }
     }
 
+    // 2.5 即時繪製「視覺相對放置」移動中的浮空方塊外框、縮放率與相對位移箭頭
+    if let Some(track) = live_track {
+        draw_live_track_overlay(&painter, rect, pad, cell_size, track);
+    }
+
     // 3. 點擊翻轉座標換算
     if response.clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
@@ -127,6 +134,115 @@ pub fn draw_board_canvas(
     }
 
     None
+}
+
+fn draw_live_track_overlay(
+    painter: &egui::Painter,
+    board_rect: Rect,
+    pad: f32,
+    cell_size: f32,
+    track: &VisualTrackOverlay,
+) {
+    let origin = Pos2::new(board_rect.left() + pad, board_rect.top() + pad);
+    let yellow = Color32::from_rgb(250, 204, 21);
+    let cyan = Color32::from_rgb(34, 211, 238);
+    let green = Color32::from_rgb(74, 222, 128);
+    let active_color = if track.aligned_streak >= 1 { green } else { yellow };
+
+    // 目標格半透明青色虛框
+    for &(dr, dc) in &track.shape.cells {
+        let r = track.target_row as f32 + dr as f32;
+        let c = track.target_col as f32 + dc as f32;
+        let cr = Rect::from_min_size(
+            Pos2::new(origin.x + c * cell_size, origin.y + r * cell_size),
+            Vec2::splat(cell_size),
+        )
+        .shrink(2.0);
+        painter.rect_stroke(cr, Rounding::same(3.0), Stroke::new(2.0_f32, cyan));
+    }
+
+    // 追蹤到的浮空方塊實測包圍盒
+    let (r_min, c_min, r_max, c_max) = track.bbox_cells;
+    let track_bbox = Rect::from_min_max(
+        Pos2::new(
+            origin.x + (c_min as f32).clamp(-0.5, 8.5) * cell_size,
+            origin.y + (r_min as f32).clamp(-0.5, 8.5) * cell_size,
+        ),
+        Pos2::new(
+            origin.x + (c_max as f32).clamp(-0.5, 8.5) * cell_size,
+            origin.y + (r_max as f32).clamp(-0.5, 8.5) * cell_size,
+        ),
+    );
+    painter.rect_filled(
+        track_bbox,
+        Rounding::same(4.0),
+        Color32::from_rgba_unmultiplied(active_color.r(), active_color.g(), active_color.b(), 42),
+    );
+    painter.rect_stroke(
+        track_bbox,
+        Rounding::same(4.0),
+        Stroke::new(2.5_f32, active_color),
+    );
+
+    // 追蹤方塊對齊網格的每格預覽
+    for &(dr, dc) in &track.shape.cells {
+        let rf = track.row_f as f32 + dr as f32;
+        let cf = track.col_f as f32 + dc as f32;
+        let cell = Rect::from_min_size(
+            Pos2::new(origin.x + cf * cell_size, origin.y + rf * cell_size),
+            Vec2::splat(cell_size),
+        )
+        .shrink(4.0);
+        painter.rect_stroke(cell, Rounding::same(2.0), Stroke::new(1.5_f32, active_color));
+    }
+
+    // 從「追蹤中心」指向「目標中心」的相對位移箭頭
+    let sh = track.shape.height().max(1) as f32;
+    let sw = track.shape.width().max(1) as f32;
+    let from = track_bbox.center();
+    let to = Pos2::new(
+        origin.x + (track.target_col as f32 + sw * 0.5) * cell_size,
+        origin.y + (track.target_row as f32 + sh * 0.5) * cell_size,
+    );
+    let diff = to - from;
+    if diff.length() >= 4.0 {
+        painter.line_segment([from, to], Stroke::new(2.5_f32, cyan));
+        let dir = diff.normalized();
+        let perp = Vec2::new(-dir.y, dir.x);
+        let tip_len = 9.0_f32;
+        let tip_w = 5.0_f32;
+        painter.line_segment(
+            [to, to - dir * tip_len + perp * tip_w],
+            Stroke::new(2.5_f32, cyan),
+        );
+        painter.line_segment(
+            [to, to - dir * tip_len - perp * tip_w],
+            Stroke::new(2.5_f32, cyan),
+        );
+    }
+
+    // 畫布頂部狀態膠囊
+    let badge_rect = Rect::from_min_max(
+        Pos2::new(board_rect.left() + 8.0, board_rect.top() + 6.0),
+        Pos2::new(board_rect.right() - 8.0, board_rect.top() + 28.0),
+    );
+    painter.rect_filled(
+        badge_rect,
+        Rounding::same(5.0),
+        Color32::from_rgba_unmultiplied(15, 23, 42, 225),
+    );
+    painter.rect_stroke(
+        badge_rect,
+        Rounding::same(5.0),
+        Stroke::new(1.0_f32, active_color),
+    );
+    painter.text(
+        badge_rect.center(),
+        Align2::CENTER_CENTER,
+        &track.status_text,
+        FontId::proportional(11.5),
+        active_color,
+    );
 }
 
 fn draw_training_target(

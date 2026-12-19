@@ -58,7 +58,7 @@ impl Default for AutoDragConfig {
             pre_focus_click: true,
             drag_steps: 24,
             settle_ms: 90,
-            mode: DragMode::FastOpenLoop,
+            mode: DragMode::VisualClosedLoop,
         }
     }
 }
@@ -171,6 +171,34 @@ pub fn execute_plan_drag_with_debug(
     verify_capture: bool,
     abort: &AtomicBool,
 ) -> Result<DragSessionDebugRecord, String> {
+    let (session, _) = execute_plan_drag_with_tracking(
+        profile,
+        board_region,
+        tray_region,
+        plan,
+        config,
+        single_step_only,
+        verify_capture,
+        abort,
+        |_| {},
+    )?;
+    Ok(session)
+}
+
+/// 執行自動拖曳並即時回報浮空方塊追蹤覆蓋層，於「視覺相對放置」成功落地時自動微調並回傳更新後的參數。
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_plan_drag_with_tracking(
+    profile: &CalibrationProfile,
+    board_region: Region,
+    tray_region: Region,
+    plan: &SolutionPlan,
+    config: AutoDragConfig,
+    single_step_only: bool,
+    verify_capture: bool,
+    abort: &AtomicBool,
+    mut on_track: impl FnMut(crate::automation::visual_servo::VisualTrackOverlay),
+) -> Result<(DragSessionDebugRecord, Option<AutoDragConfig>), String> {
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -252,26 +280,39 @@ pub fn execute_plan_drag_with_debug(
     let mut pre_focus_done = false;
     let mut completed = 0usize;
     let mut step_records = Vec::new();
+    let mut active_config = config;
+    let mut updated_config: Option<AutoDragConfig> = None;
 
     for (idx, step) in plan.steps.iter().take(total_planned_steps).enumerate() {
         if abort.load(Ordering::Relaxed) {
             break;
         }
 
-        // 視覺閉迴路模式：邊看邊移動、棋盤邊晃動量測並連續 2 幀對齊才放開
-        if config.mode == DragMode::VisualClosedLoop {
+        // 視覺相對放置模式：即時追蹤移動方塊、量測縮放與網格相對位置、邊放邊微調
+        if active_config.mode == DragMode::VisualClosedLoop {
             let res = crate::automation::visual_servo::execute_visual_servo_drag_step(
                 profile,
                 board_region,
                 tray_region,
                 idx,
                 step,
-                config,
-                config.pre_focus_click && !pre_focus_done,
+                active_config,
+                active_config.pre_focus_click && !pre_focus_done,
                 abort,
                 |_| {},
+                &mut on_track,
             );
             pre_focus_done = true;
+            if res.matched_expected {
+                if let Some(blended) = crate::automation::visual_tracker::blend_online_calibration(
+                    active_config,
+                    &res.samples,
+                    0.25,
+                ) {
+                    active_config = blended;
+                    updated_config = Some(blended);
+                }
+            }
             if res.matched_expected || !res.debug_record.aborted {
                 completed += 1;
             }
@@ -280,7 +321,9 @@ pub fn execute_plan_drag_with_debug(
             if failed_abort {
                 break;
             }
-            if idx + 1 < total_planned_steps && !sleep_interruptible(config.step_pause_ms, abort) {
+            if idx + 1 < total_planned_steps
+                && !sleep_interruptible(active_config.step_pause_ms, abort)
+            {
                 break;
             }
             continue;
@@ -483,22 +526,25 @@ pub fn execute_plan_drag_with_debug(
         CFRelease(source);
     }
 
-    Ok(DragSessionDebugRecord {
-        session_id,
-        os: std::env::consts::OS.to_string(),
-        arch: std::env::consts::ARCH.to_string(),
-        window_title: profile.window_title.clone(),
-        relative_to_window: profile.relative_to_window,
-        board_region,
-        tray_region,
-        config: AutoDragConfigSnapshot::from_config(config, single_step_only),
-        completed_steps: completed,
-        total_planned_steps,
-        error: None,
-        user_tag: DragOutcomeTag::Untagged,
-        user_note: String::new(),
-        steps: step_records,
-    })
+    Ok((
+        DragSessionDebugRecord {
+            session_id,
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            window_title: profile.window_title.clone(),
+            relative_to_window: profile.relative_to_window,
+            board_region,
+            tray_region,
+            config: AutoDragConfigSnapshot::from_config(active_config, single_step_only),
+            completed_steps: completed,
+            total_planned_steps,
+            error: None,
+            user_tag: DragOutcomeTag::Untagged,
+            user_note: String::new(),
+            steps: step_records,
+        },
+        updated_config,
+    ))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -521,23 +567,53 @@ pub fn execute_plan_drag_with_debug(
     plan: &SolutionPlan,
     config: AutoDragConfig,
     single_step_only: bool,
-    _verify_capture: bool,
-    _abort: &AtomicBool,
+    verify_capture: bool,
+    abort: &AtomicBool,
 ) -> Result<DragSessionDebugRecord, String> {
-    Ok(DragSessionDebugRecord {
-        session_id: now_millis(),
-        os: std::env::consts::OS.to_string(),
-        arch: std::env::consts::ARCH.to_string(),
-        window_title: profile.window_title.clone(),
-        relative_to_window: profile.relative_to_window,
+    let (session, _) = execute_plan_drag_with_tracking(
+        profile,
         board_region,
         tray_region,
-        config: AutoDragConfigSnapshot::from_config(config, single_step_only),
-        completed_steps: 0,
-        total_planned_steps: plan.steps.len(),
-        error: Some("自動拖曳目前僅支援 macOS（iPhone 鏡像）".to_string()),
-        user_tag: DragOutcomeTag::Untagged,
-        user_note: String::new(),
-        steps: Vec::new(),
-    })
+        plan,
+        config,
+        single_step_only,
+        verify_capture,
+        abort,
+        |_| {},
+    )?;
+    Ok(session)
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_plan_drag_with_tracking(
+    profile: &CalibrationProfile,
+    board_region: Region,
+    tray_region: Region,
+    plan: &SolutionPlan,
+    config: AutoDragConfig,
+    single_step_only: bool,
+    _verify_capture: bool,
+    _abort: &AtomicBool,
+    _on_track: impl FnMut(crate::automation::visual_servo::VisualTrackOverlay),
+) -> Result<(DragSessionDebugRecord, Option<AutoDragConfig>), String> {
+    Ok((
+        DragSessionDebugRecord {
+            session_id: now_millis(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            window_title: profile.window_title.clone(),
+            relative_to_window: profile.relative_to_window,
+            board_region,
+            tray_region,
+            config: AutoDragConfigSnapshot::from_config(config, single_step_only),
+            completed_steps: 0,
+            total_planned_steps: plan.steps.len(),
+            error: Some("自動拖曳目前僅支援 macOS（iPhone 鏡像）".to_string()),
+            user_tag: DragOutcomeTag::Untagged,
+            user_note: String::new(),
+            steps: Vec::new(),
+        },
+        None,
+    ))
 }

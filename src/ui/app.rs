@@ -24,10 +24,12 @@ use crate::automation::manual_trainer::{
 use crate::automation::manual_trainer::{
     ManualDragSample, ManualTrainEvent, ManualTrainingTarget,
 };
-use crate::automation::mouse_drag::{execute_plan_drag_with_debug, AutoDragConfig};
+use crate::automation::mouse_drag::{execute_plan_drag_with_tracking, AutoDragConfig};
 #[cfg(target_os = "macos")]
 use crate::automation::visual_servo::spawn_visual_auto_calibration;
-use crate::automation::visual_servo::{CalibrationTarget, VisualCalibEvent};
+use crate::automation::visual_servo::{
+    CalibrationTarget, VisualCalibEvent, VisualTrackOverlay,
+};
 #[cfg(target_os = "macos")]
 use crate::capture::mac_permissions::{
     open_accessibility_settings, open_screen_recording_settings, request_accessibility_permission,
@@ -95,7 +97,9 @@ enum UiMessage {
         total: usize,
         error: Option<String>,
         debug_record: Option<DragSessionDebugRecord>,
+        updated_config: Option<AutoDragConfig>,
     },
+    TrackOverlay(Option<VisualTrackOverlay>),
     #[allow(dead_code)]
     ManualTrainEvent(ManualTrainEvent),
     #[allow(dead_code)]
@@ -141,6 +145,7 @@ pub struct AssistantApp {
     visual_calib_phase: Option<String>,
     #[allow(dead_code)]
     visual_calib_cancel: Arc<AtomicBool>,
+    live_track: Option<VisualTrackOverlay>,
     #[allow(dead_code)]
     manual_training_active: bool,
     #[allow(dead_code)]
@@ -224,7 +229,7 @@ impl AssistantApp {
             .as_ref()
             .map_or(1.45, |p| p.drag_gain_y)
             .clamp(0.8, 2.2);
-        let drag_mode = profile.as_ref().map_or(DragMode::FastOpenLoop, |p| p.drag_mode);
+        let drag_mode = profile.as_ref().map_or_else(DragMode::default, |p| p.drag_mode);
         let last_colors = profile.as_ref().map(|p| p.colors);
         let selected_window = profile
             .as_ref()
@@ -300,6 +305,7 @@ impl AssistantApp {
             visual_calib_target: None,
             visual_calib_phase: None,
             visual_calib_cancel: Arc::new(AtomicBool::new(false)),
+            live_track: None,
             manual_training_active: false,
             manual_training_target_count: 3,
             manual_training_samples: Vec::new(),
@@ -546,7 +552,9 @@ impl AssistantApp {
         thread::spawn(move || {
             let capturer = ScreenCapturer::new();
             let (board_reg, tray_reg) = capturer.resolve_regions(&profile);
-            let res = execute_plan_drag_with_debug(
+            let track_tx = tx.clone();
+            let track_ctx = repaint_ctx.clone();
+            let res = execute_plan_drag_with_tracking(
                 &profile,
                 board_reg,
                 tray_reg,
@@ -555,20 +563,27 @@ impl AssistantApp {
                 single_step_only,
                 debug_enabled,
                 &abort,
+                move |ov| {
+                    let _ = track_tx.send(UiMessage::TrackOverlay(Some(ov)));
+                    track_ctx.request_repaint();
+                },
             );
             running.store(false, Ordering::Release);
+            let _ = tx.send(UiMessage::TrackOverlay(None));
             let msg = match res {
-                Ok(record) => UiMessage::AutoDragDone {
+                Ok((record, updated_config)) => UiMessage::AutoDragDone {
                     completed: record.completed_steps,
                     total: record.total_planned_steps,
                     error: record.error.clone(),
                     debug_record: if debug_enabled { Some(record) } else { None },
+                    updated_config,
                 },
                 Err(err) => UiMessage::AutoDragDone {
                     completed: 0,
                     total: planned_n,
                     error: Some(err),
                     debug_record: None,
+                    updated_config: None,
                 },
             };
             let _ = tx.send(msg);
@@ -896,6 +911,9 @@ impl AssistantApp {
                             self.status_text = format!("🤖 校正 {index}/{total}：{message}");
                         }
                     }
+                    VisualCalibEvent::TrackUpdate(ov) => {
+                        self.live_track = Some(ov);
+                    }
                     VisualCalibEvent::StepSucceeded {
                         completed,
                         total,
@@ -933,15 +951,32 @@ impl AssistantApp {
                         self.visual_calib_active = false;
                         self.visual_calib_target = None;
                         self.visual_calib_phase = None;
+                        self.live_track = None;
                         self.status_text = format!("⚠️ 視覺自動校正未完成：{reason}");
                     }
                 },
+                UiMessage::TrackOverlay(ov) => {
+                    self.live_track = ov;
+                }
                 UiMessage::AutoDragDone {
                     completed,
                     total,
                     error,
                     debug_record,
+                    updated_config,
                 } => {
+                    self.live_track = None;
+                    if let Some(cfg) = updated_config {
+                        self.drag_gain_x = cfg.gain_x;
+                        self.drag_gain_y = cfg.gain_y;
+                        self.drag_offset_cells_y = cfg.offset_cells_y;
+                        if let Some(ref mut p) = self.profile {
+                            p.drag_gain_x = cfg.gain_x;
+                            p.drag_gain_y = cfg.gain_y;
+                            p.drag_offset_cells_y = cfg.offset_cells_y;
+                            let _ = save_profile(p, None);
+                        }
+                    }
                     self.sync_shared(true);
                     if let Some(rec) = debug_record {
                         let _ = append_drag_session(&rec, None);
@@ -1022,6 +1057,7 @@ impl AssistantApp {
                     screen_bounds,
                     bg_texture,
                     capture_error,
+                    viewport_initialized: false,
                 });
                 ctx.request_repaint();
             } else {
@@ -1365,6 +1401,48 @@ impl eframe::App for AssistantApp {
                                 );
                             });
 
+                            // 直接於主控制列顯示拖曳模式切換（免進 Debug 區即可看見與切換）
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new("模式：")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                let prev_mode = self.drag_mode;
+                                if ui
+                                    .selectable_label(
+                                        self.drag_mode == DragMode::VisualClosedLoop,
+                                        egui::RichText::new(DragMode::VisualClosedLoop.label())
+                                            .size(11.5),
+                                    )
+                                    .on_hover_text(
+                                        "抓起方塊後即時辨識大小與棋盤位置，用相對位移對齊目標格放下，並邊放邊自動微調參數",
+                                    )
+                                    .clicked()
+                                {
+                                    self.drag_mode = DragMode::VisualClosedLoop;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.drag_mode == DragMode::FastOpenLoop,
+                                        egui::RichText::new(DragMode::FastOpenLoop.label())
+                                            .size(11.5),
+                                    )
+                                    .on_hover_text("直接依校準後的倍率與偏移一次拖曳完成")
+                                    .clicked()
+                                {
+                                    self.drag_mode = DragMode::FastOpenLoop;
+                                }
+                                if self.drag_mode != prev_mode {
+                                    if let Some(ref mut p) = self.profile {
+                                        p.drag_mode = self.drag_mode;
+                                        let _ = save_profile(p, None);
+                                    }
+                                    self.status_text =
+                                        format!("已切換拖曳模式：{}", self.drag_mode.label());
+                                }
+                            });
+
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new("長壓放大：")
@@ -1685,6 +1763,7 @@ impl eframe::App for AssistantApp {
                         self.view_mode,
                         44.0,
                         training_overlay,
+                        self.live_track.as_ref(),
                     );
                 });
                 if let Some((r, c)) = toggled_cell {

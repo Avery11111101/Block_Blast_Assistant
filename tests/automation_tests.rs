@@ -405,3 +405,109 @@ fn test_pick_calibration_target_selects_distinct_quadrants() {
     assert_ne!(first.slot_index, second.slot_index);
     assert_ne!(first.quadrant, second.quadrant);
 }
+
+#[test]
+fn test_diagonal_d3_not_confused_with_3x3() {
+    use block_blast_assistant::shapes::match_mask_to_shape;
+    use block_blast_assistant::vision::img::MaskImage;
+
+    let size = 90usize;
+    let cell = 30usize;
+    // 建立斜 3 格遮罩（左下到右上：row=0 col=2, row=1 col=1, row=2 col=0）
+    let mut diag_mask = MaskImage::zeros(size, size);
+    for &(r, c) in &[(0usize, 2usize), (1, 1), (2, 0)] {
+        for y in (r * cell)..((r + 1) * cell) {
+            for x in (c * cell)..((c + 1) * cell) {
+                diag_mask.set(x, y, 255);
+            }
+        }
+    }
+    let (matched_diag, conf_diag) = match_mask_to_shape(&diag_mask, Some(30.0), None);
+    assert_eq!(matched_diag.name, "D3_1");
+    assert!(conf_diag > 0.70, "diag conf too low: {conf_diag}");
+
+    // 建立實心 3×3 遮罩
+    let solid_mask = MaskImage {
+        width: size,
+        height: size,
+        data: vec![255; size * size],
+    };
+    let (matched_solid, conf_solid) = match_mask_to_shape(&solid_mask, Some(30.0), None);
+    assert_eq!(matched_solid.name, "3x3");
+    assert!(conf_solid > 0.85, "solid conf too low: {conf_solid}");
+}
+
+#[test]
+fn test_visual_tracker_reports_scale_and_bbox() {
+    use block_blast_assistant::automation::visual_tracker::track_dragged_block;
+    use block_blast_assistant::models::ColorCalibration;
+    use block_blast_assistant::vision::img::BgrImage;
+
+    let size = 160usize; // cell_w = cell_h = 20px
+    let mut base_data = vec![0u8; size * size * 3];
+    for px in base_data.chunks_exact_mut(3) {
+        px[0] = 55;
+        px[1] = 35;
+        px[2] = 25;
+    }
+    let baseline = BgrImage::from_raw(size, size, base_data.clone());
+
+    let mut curr_data = base_data;
+    // 在約 (row=2, col=3) 繪製略放大 1.1x 的 2×2 浮空方塊 (44×44 px)
+    for y in 40..84 {
+        for x in 60..104 {
+            let idx = (y * size + x) * 3;
+            curr_data[idx] = 40;
+            curr_data[idx + 1] = 165;
+            curr_data[idx + 2] = 245;
+        }
+    }
+    let current = BgrImage::from_raw(size, size, curr_data);
+    let shape = BlockShape::new("2x2", vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+
+    let tracked = track_dragged_block(&baseline, &current, &shape, &ColorCalibration::default())
+        .expect("should track scaled block");
+    assert!((tracked.detected_scale - 1.10).abs() < 0.08);
+    assert!((tracked.bbox_cells.0 - 2.0).abs() < 0.1);
+    assert!((tracked.bbox_cells.1 - 3.0).abs() < 0.1);
+}
+
+#[test]
+fn test_blend_online_calibration_smoothly_updates() {
+    use block_blast_assistant::automation::visual_tracker::{
+        blend_online_calibration, ServoSample,
+    };
+
+    let base = AutoDragConfig {
+        gain_x: 1.30,
+        gain_y: 1.30,
+        offset_cells_y: -1.80,
+        ..AutoDragConfig::default()
+    };
+    let true_gx = 1.60_f64;
+    let true_gy = 1.50_f64;
+    let true_off = -2.20_f64;
+    let cell_h = 40.0_f64;
+    let samples: Vec<ServoSample> = [
+        (0.0, -100.0, 1.0),
+        (60.0, -180.0, 1.0),
+        (-50.0, -240.0, 3.0),
+    ]
+    .into_iter()
+    .map(|(dx, dy, weight)| ServoSample {
+        start_x: 500.0,
+        start_y: 600.0,
+        cursor_x: 500.0 + dx,
+        cursor_y: 600.0 + dy,
+        block_center_x: 500.0 + true_gx * dx,
+        block_center_y: 600.0 + true_off * cell_h + true_gy * dy,
+        cell_h,
+        weight,
+    })
+    .collect();
+
+    let updated = blend_online_calibration(base, &samples, 0.25).expect("should blend");
+    assert!(updated.gain_x > base.gain_x && updated.gain_x < true_gx as f32);
+    assert!(updated.gain_y > base.gain_y && updated.gain_y < true_gy as f32);
+    assert!(updated.offset_cells_y < base.offset_cells_y && updated.offset_cells_y > true_off as f32);
+}

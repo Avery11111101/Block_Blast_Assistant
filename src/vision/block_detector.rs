@@ -164,8 +164,8 @@ impl BlockDetector {
             }
         }
 
-        // 形態學閉運算封閉外框縫隙 + 孔洞填充補齊同色系方塊內部 + 開運算移除背景細碎雜點
-        let k_size = if sh.min(sw) < 120 { 3 } else { 5 };
+        // 形態學閉運算核固定為 3，保護斜向（D2/D3）與凹陷方塊輪廓不因光暈黏成實心矩形
+        let k_size = 3;
         let closed = morph_close(&raw_mask, k_size);
         let filled = fill_holes(&closed);
         let cleaned = morph_open(&filled, k_size);

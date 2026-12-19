@@ -83,9 +83,9 @@ fn default_drag_gain_y() -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DragMode {
     /// 快速盲拖（使用校準後的偏移與倍率參數單次平滑拖曳）。
-    #[default]
     FastOpenLoop,
-    /// 視覺閉迴路精準拖曳（拖曳中即時追蹤、晃動估測並連續 2 幀對齊目標格才放開）。
+    /// 視覺相對放置（免手動校準：即時追蹤移動方塊、量測縮放與網格相對位置、邊放邊微調）。
+    #[default]
     VisualClosedLoop,
 }
 
@@ -93,7 +93,7 @@ impl DragMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::FastOpenLoop => "⚡ 快速盲拖",
-            Self::VisualClosedLoop => "👁 視覺閉迴路",
+            Self::VisualClosedLoop => "👁 視覺相對放置（免校準）",
         }
     }
 }

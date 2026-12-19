@@ -295,12 +295,15 @@ pub fn match_mask_to_shape(
         shape: &'a BlockShape,
         iou: f32,
         aspect_ratio: f32,
+        fill_score: f32,
         size_score: Option<f32>,
         seam_ratio: Option<f32>,
     }
 
     let mut candidates: Vec<Cand<'_>> = Vec::with_capacity(shapes.len());
     let mut max_seam_ratio = 0.0f32;
+    let total_mask_pixels = (mw * mh).max(1) as f32;
+    let actual_fill_ratio = (binary_mask.count_nonzero() as f32 / total_mask_pixels).clamp(0.0, 1.0);
 
     for (shape, tmpl) in shapes.iter().zip(templates.iter()) {
         let th = tmpl.height;
@@ -313,7 +316,7 @@ pub fn match_mask_to_shape(
             continue;
         }
 
-        // 2. 將輸入遮罩縮放到模板尺寸計算 IoU
+        // 2. 將輸入遮罩縮放到模板尺寸計算 IoU 與逐格佔比一致性
         let resized = resize_area_f32(&mask_f32, tw, th);
         let mut inter = 0usize;
         let mut union = 0usize;
@@ -328,6 +331,41 @@ pub fn match_mask_to_shape(
             }
         }
         let iou = inter as f32 / union.max(1) as f32;
+
+        // 整體填充率與逐格佔比驗證，防止斜向 D2/D3（填充率 33%–50%）被實心 2x2/3x3 誤吃
+        let sw_u = shape.width().max(1);
+        let sh_u = shape.height().max(1);
+        let shape_fill_ratio = shape.size() as f32 / (sw_u * sh_u) as f32;
+        let fill_diff_score = (1.0 - (actual_fill_ratio - shape_fill_ratio).abs() * 1.65).max(0.0);
+
+        let mut on_sum = 0.0_f32;
+        let mut on_cnt = 0usize;
+        let mut off_sum = 0.0_f32;
+        let mut off_cnt = 0usize;
+        for gr in 0..sh_u {
+            let y0 = (gr * mh) / sh_u;
+            let y1 = (((gr + 1) * mh) / sh_u).max(y0 + 1).min(mh);
+            for gc in 0..sw_u {
+                let x0 = (gc * mw) / sw_u;
+                let x1 = (((gc + 1) * mw) / sw_u).max(x0 + 1).min(mw);
+                let occ = mask_f32.mean_rect(x0, y0, x1, y1);
+                if shape.cells.contains(&(gr as i32, gc as i32)) {
+                    on_sum += occ;
+                    on_cnt += 1;
+                } else {
+                    off_sum += occ;
+                    off_cnt += 1;
+                }
+            }
+        }
+        let on_mean = if on_cnt > 0 { on_sum / on_cnt as f32 } else { 0.0 };
+        let off_mean = if off_cnt > 0 { off_sum / off_cnt as f32 } else { 0.0 };
+        let cell_contrast = if off_cnt > 0 {
+            (on_mean - off_mean).clamp(0.0, 1.0)
+        } else {
+            on_mean.clamp(0.0, 1.0)
+        };
+        let fill_score = (0.55 * fill_diff_score + 0.45 * cell_contrast).clamp(0.0, 1.0);
 
         // 3. 尺寸相符度
         let size_score = expected_cell_px.filter(|&px| px > 2.0).map(|px| {
@@ -354,6 +392,7 @@ pub fn match_mask_to_shape(
             shape,
             iou,
             aspect_ratio,
+            fill_score,
             size_score,
             seam_ratio,
         });
@@ -367,18 +406,26 @@ pub fn match_mask_to_shape(
     for cand in candidates {
         let score = if use_seams {
             let seam_score = match cand.seam_ratio {
-                None => 0.30,
+                // 不再對無內部接縫形狀（D2/D3/1x1）施加固定低分懲罰
+                None => (0.55 + 0.45 * cand.fill_score).clamp(0.0, 1.0),
                 Some(sr) => ((sr - 1.0) / 3.5).clamp(0.0, 1.0),
             };
             if let Some(ss) = cand.size_score {
-                0.42 * cand.iou + 0.13 * cand.aspect_ratio + 0.25 * ss + 0.20 * seam_score
+                0.42 * cand.iou
+                    + 0.10 * cand.aspect_ratio
+                    + 0.18 * cand.fill_score
+                    + 0.18 * ss
+                    + 0.12 * seam_score
             } else {
-                0.58 * cand.iou + 0.17 * cand.aspect_ratio + 0.25 * seam_score
+                0.52 * cand.iou
+                    + 0.14 * cand.aspect_ratio
+                    + 0.22 * cand.fill_score
+                    + 0.12 * seam_score
             }
         } else if let Some(ss) = cand.size_score {
-            0.52 * cand.iou + 0.16 * cand.aspect_ratio + 0.32 * ss
+            0.48 * cand.iou + 0.12 * cand.aspect_ratio + 0.20 * cand.fill_score + 0.20 * ss
         } else {
-            0.78 * cand.iou + 0.22 * cand.aspect_ratio
+            0.62 * cand.iou + 0.14 * cand.aspect_ratio + 0.24 * cand.fill_score
         };
 
         if score > best_score {

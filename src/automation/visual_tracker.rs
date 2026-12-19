@@ -20,6 +20,10 @@ pub struct TrackedBlockState {
     pub row_f: f64,
     /// 浮空方塊左上角對應的浮點欄座標（0..=7）。
     pub col_f: f64,
+    /// 浮空方塊包圍盒在棋盤格座標中的 `(r_min, c_min, r_max, c_max)`。
+    pub bbox_cells: (f64, f64, f64, f64),
+    /// 實測浮空方塊寬高相對於標準棋盤單格尺寸的縮放倍率（約 1.0 表示與棋盤等大）。
+    pub detected_scale: f64,
     /// 偵測信心度（0.0..=1.0）。
     pub confidence: f32,
     /// 是否由幀差主體與格內預覽雙重特徵同時確認。
@@ -102,7 +106,8 @@ pub fn track_dragged_block(
     let min_area = (one_cell_area * 0.25).max(12.0) as usize;
     let max_area = (expected_area * 3.2).max(one_cell_area * 3.5) as usize;
 
-    let mut best_blob: Option<(f64, f64, f64, usize)> = None; // (score, cx, cy, area)
+    // (score, cx, cy, area, min_x, min_y, max_x, max_y)
+    let mut best_blob: Option<(f64, f64, f64, usize, usize, usize, usize, usize)> = None;
     for (label_id, &area) in areas.iter().enumerate().skip(1) {
         if area < min_area || area > max_area {
             continue;
@@ -140,8 +145,11 @@ pub fn track_dragged_block(
         let area_ratio = (area as f64 / expected_area.max(1.0)).clamp(0.1, 4.0);
         let ratio_penalty = (area_ratio.ln().abs()) * 0.4;
         let score = (area as f64) / (1.0 + ratio_penalty);
-        if best_blob.as_ref().is_none_or(|(s, _, _, _)| score > *s) {
-            best_blob = Some((score, cx, cy, area));
+        if best_blob
+            .as_ref()
+            .is_none_or(|(s, _, _, _, _, _, _, _)| score > *s)
+        {
+            best_blob = Some((score, cx, cy, area, min_x, min_y, max_x, max_y));
         }
     }
 
@@ -149,39 +157,76 @@ pub fn track_dragged_block(
     let preview_hit = detect_preview_cell_center(&base_lab, &curr_lab, shape, diff_threshold);
 
     // 3. 雙重特徵融合
-    let (final_cx, final_cy, confidence, dual_confirmed, blob_area_px) =
+    let (final_cx, final_cy, confidence, dual_confirmed, blob_area_px, bbox_cells, detected_scale) =
         match (best_blob, preview_hit) {
-            (Some((_, bcx, bcy, area)), Some((pcx, pcy, p_score))) => {
+            (Some((_, bcx, bcy, area, min_x, min_y, max_x, max_y)), Some((pcx, pcy, p_score))) => {
+                let bw_cells = ((max_x - min_x + 1) as f64 / cell_w).max(0.2);
+                let bh_cells = ((max_y - min_y + 1) as f64 / cell_h).max(0.2);
+                let scale = (((bw_cells / shape_w) + (bh_cells / shape_h)) * 0.5).clamp(0.4, 2.0);
+                let bbox = (
+                    min_y as f64 / cell_h,
+                    min_x as f64 / cell_w,
+                    (max_y + 1) as f64 / cell_h,
+                    (max_x + 1) as f64 / cell_w,
+                );
                 let dist_cells =
                     (((bcx - pcx) / cell_w).powi(2) + ((bcy - pcy) / cell_h).powi(2)).sqrt();
                 if dist_cells <= 1.0 {
                     // 兩者一致時以加權平均抑制浮空陰影或格線偏移
                     let cx = bcx * 0.65 + pcx * 0.35;
                     let cy = bcy * 0.65 + pcy * 0.35;
-                    let conf = (0.75 + 0.25 * (1.0 - dist_cells as f32).clamp(0.0, 1.0)
+                    let conf = (0.75
+                        + 0.25 * (1.0 - dist_cells as f32).clamp(0.0, 1.0)
                         + 0.1 * p_score)
                         .clamp(0.0, 1.0);
-                    (cx, cy, conf, true, area)
+                    (cx, cy, conf, true, area, bbox, scale)
                 } else {
                     // 若距離較遠，優先採信主體連通區塊
-                    (bcx, bcy, 0.72, false, area)
+                    (bcx, bcy, 0.72, false, area, bbox, scale)
                 }
             }
-            (Some((_, bcx, bcy, area)), None) => (bcx, bcy, 0.68, false, area),
+            (Some((_, bcx, bcy, area, min_x, min_y, max_x, max_y)), None) => {
+                let bw_cells = ((max_x - min_x + 1) as f64 / cell_w).max(0.2);
+                let bh_cells = ((max_y - min_y + 1) as f64 / cell_h).max(0.2);
+                let scale = (((bw_cells / shape_w) + (bh_cells / shape_h)) * 0.5).clamp(0.4, 2.0);
+                let bbox = (
+                    min_y as f64 / cell_h,
+                    min_x as f64 / cell_w,
+                    (max_y + 1) as f64 / cell_h,
+                    (max_x + 1) as f64 / cell_w,
+                );
+                (bcx, bcy, 0.68, false, area, bbox, scale)
+            }
             (None, Some((pcx, pcy, p_score))) if p_score >= 0.55 => {
-                (pcx, pcy, (0.55 + p_score * 0.3).clamp(0.0, 0.88), false, 0)
+                let r_min = (pcy / cell_h) - shape_h * 0.5;
+                let c_min = (pcx / cell_w) - shape_w * 0.5;
+                let bbox = (r_min, c_min, r_min + shape_h, c_min + shape_w);
+                (
+                    pcx,
+                    pcy,
+                    (0.55 + p_score * 0.3).clamp(0.0, 0.88),
+                    false,
+                    0,
+                    bbox,
+                    1.0,
+                )
             }
             _ => return None,
         };
 
-    let row_f = (final_cy / cell_h) - shape_h * 0.5;
-    let col_f = (final_cx / cell_w) - shape_w * 0.5;
+    // 依據實測縮放倍率修正網格左上角估測
+    let effective_w = shape_w * detected_scale.clamp(0.85, 1.15);
+    let effective_h = shape_h * detected_scale.clamp(0.85, 1.15);
+    let row_f = (final_cy / cell_h) - effective_h * 0.5;
+    let col_f = (final_cx / cell_w) - effective_w * 0.5;
 
     Some(TrackedBlockState {
         center_x_px: final_cx,
         center_y_px: final_cy,
         row_f,
         col_f,
+        bbox_cells,
+        detected_scale,
         confidence,
         dual_confirmed,
         blob_area_px,
@@ -341,5 +386,24 @@ pub fn fit_servo_samples(
         gain_y,
         offset_cells_y,
         ..base_config
+    })
+}
+
+/// 邊放邊校準（EMA 指數移動平均平滑更新）：當單步落地驗證精準命中時，
+/// 以溫和權重 `alpha`（預設 0.25）吸收最新樣本，避免單次雜訊造成參數震盪。
+pub fn blend_online_calibration(
+    current: AutoDragConfig,
+    samples: &[ServoSample],
+    alpha: f32,
+) -> Option<AutoDragConfig> {
+    let fitted = fit_servo_samples(samples, current)?;
+    let a = alpha.clamp(0.05, 0.6);
+    let keep = 1.0 - a;
+    Some(AutoDragConfig {
+        gain_x: (current.gain_x * keep + fitted.gain_x * a).clamp(0.8, 2.2),
+        gain_y: (current.gain_y * keep + fitted.gain_y * a).clamp(0.8, 2.2),
+        offset_cells_y: (current.offset_cells_y * keep + fitted.offset_cells_y * a)
+            .clamp(-4.5, 0.5),
+        ..current
     })
 }

@@ -26,6 +26,7 @@ pub struct MacOverlayCalibration {
     pub screen_bounds: Option<Region>,
     pub bg_texture: Option<egui::TextureHandle>,
     pub capture_error: Option<String>,
+    pub viewport_initialized: bool,
 }
 
 /// 框選視窗結束時的回傳結果：`(棋盤區域, 三塊區域, 是否恢復自動追蹤)`。
@@ -149,14 +150,17 @@ pub fn show_mac_overlay_viewport(
         .with_title("螢幕框選校準（等比縮放預覽）")
         .with_always_on_top();
 
-    if let Some(bounds) = overlay.screen_bounds {
-        let (pos, size) = compute_preview_window_layout(bounds);
-        builder = builder
-            .with_position(pos)
-            .with_inner_size(size)
-            .with_min_inner_size([560.0, 400.0]);
-    } else {
-        builder = builder.with_inner_size([720.0, 480.0]);
+    if !overlay.viewport_initialized {
+        if let Some(bounds) = overlay.screen_bounds {
+            let (pos, size) = compute_preview_window_layout(bounds);
+            builder = builder
+                .with_position(pos)
+                .with_inner_size(size)
+                .with_min_inner_size([560.0, 400.0]);
+        } else {
+            builder = builder.with_inner_size([720.0, 480.0]);
+        }
+        overlay.viewport_initialized = true;
     }
 
     ctx.show_viewport_immediate(viewport_id, builder, |ov_ctx, _class| {
@@ -272,20 +276,62 @@ pub fn show_mac_overlay_viewport(
                         ov_ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                     }
 
-                    if resp.drag_started() {
-                        overlay.drag_start = resp
-                            .interact_pointer_pos()
-                            .map(|p| clamp_pos_to_rect(p, display_rect));
-                        overlay.drag_current = overlay.drag_start;
-                    } else if resp.dragged() {
-                        if let Some(p) = resp.interact_pointer_pos() {
+                    // 懸停十字準星輔助線（精準對齊棋盤邊緣，避免框到外圍發光燈泡）
+                    if let Some(hover_pos) = ov_ctx.input(|i| i.pointer.hover_pos()) {
+                        if display_rect.contains(hover_pos) && overlay.drag_start.is_none() {
+                            let guide_stroke = Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(56, 189, 248, 130),
+                            );
+                            painter.line_segment(
+                                [
+                                    egui::pos2(display_rect.min.x, hover_pos.y),
+                                    egui::pos2(display_rect.max.x, hover_pos.y),
+                                ],
+                                guide_stroke,
+                            );
+                            painter.line_segment(
+                                [
+                                    egui::pos2(hover_pos.x, display_rect.min.y),
+                                    egui::pos2(hover_pos.x, display_rect.max.y),
+                                ],
+                                guide_stroke,
+                            );
+                        }
+                    }
+
+                    // 直接使用指標按下的第一幀座標（press_origin），徹底消除 drag_threshold 導致的起點位移
+                    let (primary_pressed, primary_down, primary_released, press_origin, latest_pos) =
+                        ov_ctx.input(|i| {
+                            (
+                                i.pointer.primary_pressed(),
+                                i.pointer.primary_down(),
+                                i.pointer.primary_released(),
+                                i.pointer.press_origin(),
+                                i.pointer.interact_pos(),
+                            )
+                        });
+
+                    if primary_pressed {
+                        if let Some(origin) = press_origin.or(latest_pos) {
+                            if display_rect.contains(origin) {
+                                let clamped = clamp_pos_to_rect(origin, display_rect);
+                                overlay.drag_start = Some(clamped);
+                                overlay.drag_current = Some(clamped);
+                            }
+                        }
+                    } else if primary_down && overlay.drag_start.is_some() {
+                        if let Some(p) = latest_pos {
                             overlay.drag_current = Some(clamp_pos_to_rect(p, display_rect));
                         }
-                    } else if resp.drag_stopped() {
-                        if let (Some(p0), Some(p1)) = (overlay.drag_start, overlay.drag_current) {
+                    } else if primary_released && overlay.drag_start.is_some() {
+                        let end_pos = latest_pos
+                            .or(overlay.drag_current)
+                            .unwrap_or_else(|| overlay.drag_start.unwrap());
+                        if let Some(p0) = overlay.drag_start {
                             let sel = egui::Rect::from_two_pos(
                                 clamp_pos_to_rect(p0, display_rect),
-                                clamp_pos_to_rect(p1, display_rect),
+                                clamp_pos_to_rect(end_pos, display_rect),
                             );
                             if let Some(abs_reg) =
                                 map_preview_rect_to_screen(sel, display_rect, bounds)
@@ -319,8 +365,39 @@ pub fn show_mac_overlay_viewport(
                         painter.rect_filled(
                             sel,
                             Rounding::ZERO,
-                            Color32::from_rgba_unmultiplied(56, 189, 248, 45),
+                            Color32::from_rgba_unmultiplied(56, 189, 248, 38),
                         );
+
+                        // 步驟 1 顯示 8×8 網格輔助線；步驟 2 顯示 3 槽位等分線
+                        let grid_stroke = Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(125, 211, 252, 130),
+                        );
+                        if overlay.step == 0 && sel.width() >= 24.0 && sel.height() >= 24.0 {
+                            for idx in 1..8 {
+                                let t = idx as f32 / 8.0;
+                                let x = sel.min.x + sel.width() * t;
+                                let y = sel.min.y + sel.height() * t;
+                                painter.line_segment(
+                                    [egui::pos2(x, sel.min.y), egui::pos2(x, sel.max.y)],
+                                    grid_stroke,
+                                );
+                                painter.line_segment(
+                                    [egui::pos2(sel.min.x, y), egui::pos2(sel.max.x, y)],
+                                    grid_stroke,
+                                );
+                            }
+                        } else if overlay.step == 1 && sel.width() >= 24.0 && sel.height() >= 16.0 {
+                            for idx in 1..3 {
+                                let t = idx as f32 / 3.0;
+                                let x = sel.min.x + sel.width() * t;
+                                painter.line_segment(
+                                    [egui::pos2(x, sel.min.y), egui::pos2(x, sel.max.y)],
+                                    grid_stroke,
+                                );
+                            }
+                        }
+
                         painter.rect_stroke(
                             sel,
                             Rounding::ZERO,

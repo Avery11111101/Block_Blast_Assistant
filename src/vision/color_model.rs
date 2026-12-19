@@ -102,13 +102,15 @@ fn estimate_tray_background(tray_bgr: &BgrImage) -> ([f32; 3], f32) {
     let th = tray_lab.height;
     let tw = tray_lab.width;
 
-    let top_h = ((th as f32 * 0.12) as usize).max(2).min(th);
+    // 避開最頂端 4%（避免沾到棋盤下緣發光燈泡），減少暖色背景門檻被異常拉高
+    let top_y0 = ((th as f32 * 0.04) as usize).min(th.saturating_sub(1));
+    let top_h = ((th as f32 * 0.14) as usize).max(top_y0 + 2).min(th);
     let bot_y = ((th as f32 * 0.88) as usize).min(th.saturating_sub(2));
     let left_w = ((tw as f32 * 0.05) as usize).max(2).min(tw);
     let right_x = ((tw as f32 * 0.95) as usize).min(tw.saturating_sub(2));
 
     let mut border_pixels: Vec<[f32; 3]> = Vec::new();
-    for y in 0..top_h {
+    for y in top_y0..top_h {
         for x in 0..tw {
             border_pixels.push(tray_lab.get(x, y));
         }
@@ -118,7 +120,7 @@ fn estimate_tray_background(tray_bgr: &BgrImage) -> ([f32; 3], f32) {
             border_pixels.push(tray_lab.get(x, y));
         }
     }
-    for y in 0..th {
+    for y in top_y0..th {
         for x in 0..left_w {
             border_pixels.push(tray_lab.get(x, y));
         }
@@ -133,11 +135,11 @@ fn estimate_tray_background(tray_bgr: &BgrImage) -> ([f32; 3], f32) {
         .map(|&p| lab_distance_scalar(p, tray_bg_lab))
         .collect();
     let tray_noise = if bg_dists.is_empty() {
-        5.0
+        4.5
     } else {
-        percentile_f32(&mut bg_dists, 92.0)
+        percentile_f32(&mut bg_dists, 78.0)
     };
-    let tray_threshold = (tray_noise * 2.2 + 7.5).clamp(13.0, 40.0);
+    let tray_threshold = (tray_noise * 2.0 + 6.5).clamp(11.0, 28.0);
     (tray_bg_lab, tray_threshold)
 }
 
@@ -252,7 +254,7 @@ fn discover_empty_board_cluster(
         }
     }
 
-    let board_threshold = (best_cand.spread * 2.4 + 8.0).clamp(18.0, 38.0);
+    let board_threshold = (best_cand.spread * 2.2 + 7.5).clamp(16.0, 30.0);
     (best_cand.med_lab, board_threshold)
 }
 
@@ -292,7 +294,7 @@ pub fn adaptive_calibrate_colors(
                     .map(|&p| lab_distance_scalar(p, med_lab))
                     .collect();
                 let board_noise = percentile_f32(&mut m_dists, 90.0);
-                let board_threshold = (board_noise * 2.4 + 8.0).clamp(18.0, 38.0);
+                let board_threshold = (board_noise * 2.2 + 7.5).clamp(16.0, 30.0);
                 return ColorCalibration {
                     empty_board_lab: med_lab,
                     tray_bg_lab,
