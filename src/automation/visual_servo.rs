@@ -3,21 +3,18 @@
 //! 全自動從下方槽位抓取方塊、推進至棋盤邊緣後進行微幅晃動量測位移倍率，
 //! 再逐格視覺逼近目標格，連續 2 幀對齊（誤差 ≤ 0.25 格）才放開並做落地驗證。
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-#[cfg(target_os = "macos")]
-use std::sync::atomic::Ordering;
-#[cfg(target_os = "macos")]
 use std::thread;
-#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
 use crate::automation::drag_debug::DragStepDebugRecord;
 use crate::automation::mouse_drag::AutoDragConfig;
-#[cfg(target_os = "macos")]
-use crate::automation::visual_tracker::{fit_servo_samples, track_dragged_block_with_prior};
-use crate::automation::visual_tracker::ServoSample;
+use crate::automation::mouse_driver::MouseDriver;
+use crate::automation::visual_tracker::{
+    fit_servo_samples, track_dragged_block_with_prior, ServoSample,
+};
 use crate::models::{BlockShape, BoardDetection, CalibrationProfile, PlacementStep, Region};
 
 /// 將視覺閉迴路拖曳的游標座標嚴格限制在合法操作範圍內：
@@ -276,9 +273,8 @@ pub fn pick_calibration_target(
     best.map(|(_, t)| t)
 }
 
-/// 在 macOS 上執行單塊「視覺閉迴路」自動拖曳：
+/// 執行單塊「視覺閉迴路」自動拖曳：
 /// 抓取 → 推進棋盤 → 邊緣晃動量測 gain → 逐格逼近 → 連續 2 幀誤差 ≤ 0.25 格才放開 → 落地驗證。
-#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 pub fn execute_visual_servo_drag_step(
     profile: &CalibrationProfile,
@@ -292,48 +288,9 @@ pub fn execute_visual_servo_drag_step(
     mut on_phase: impl FnMut(&str),
     mut on_track: impl FnMut(VisualTrackOverlay),
 ) -> VisualServoStepResult {
-    use std::ffi::c_void;
-
     use crate::automation::drag_debug::{analyze_board_delta, compute_tray_slot_energy};
     use crate::capture::screen_capture::ScreenCapturer;
     use crate::vision::board_detector::BoardDetector;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CGPoint {
-        x: f64,
-        y: f64,
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        fn CFRelease(cf: *const c_void);
-    }
-
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {
-        fn CGEventSourceCreate(state_id: u32) -> *const c_void;
-        fn CGEventCreateMouseEvent(
-            source: *const c_void,
-            mouse_type: u32,
-            mouse_cursor_position: CGPoint,
-            mouse_button: u32,
-        ) -> *const c_void;
-        fn CGEventSetIntegerValueField(event: *const c_void, field: u32, value: i64);
-        fn CGEventPost(tap: u32, event: *const c_void);
-        fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
-    }
-
-    const K_CG_EVENT_SOURCE_STATE_HID: u32 = 1;
-    const K_CG_HID_EVENT_TAP: u32 = 0;
-    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
-    const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
-    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
-    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
-    const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
-    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
-    const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
-    const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
     let slot_idx = step.slot_index.clamp(0, 2) as usize;
     let slot_w = tray_region.width.max(1) as f64 / 3.0;
@@ -373,39 +330,16 @@ pub fn execute_visual_servo_drag_step(
         estimated_delta_col: None,
     };
 
-    let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID) };
-    if source.is_null() {
-        return VisualServoStepResult {
-            debug_record: make_empty_record(start_x, start_y, true),
-            samples: Vec::new(),
-            matched_expected: false,
-            failure_reason: Some("無法建立 macOS 滑鼠事件來源，請確認輔助使用權限".to_string()),
-        };
-    }
-
-    let post_mouse = |event_type: u32, x: f64, y: f64, dx: i64, dy: i64, click_state: i64| unsafe {
-        let ev = CGEventCreateMouseEvent(
-            source,
-            event_type,
-            CGPoint { x, y },
-            K_CG_MOUSE_BUTTON_LEFT,
-        );
-        if !ev.is_null() {
-            if click_state > 0 {
-                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
-            }
-            if dx != 0 || dy != 0 {
-                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
-                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
-            }
-            CGEventPost(K_CG_HID_EVENT_TAP, ev);
-            CFRelease(ev);
+    let mouse = match MouseDriver::new() {
+        Ok(m) => m,
+        Err(reason) => {
+            return VisualServoStepResult {
+                debug_record: make_empty_record(start_x, start_y, true),
+                samples: Vec::new(),
+                matched_expected: false,
+                failure_reason: Some(reason),
+            };
         }
-    };
-
-    let warp_and_move = |x: f64, y: f64| unsafe {
-        let _ = CGWarpMouseCursorPosition(CGPoint { x, y });
-        post_mouse(K_CG_EVENT_MOUSE_MOVED, x, y, 0, 0, 0);
     };
 
     let sleep_chk = |ms: u64| -> bool {
@@ -426,7 +360,6 @@ pub fn execute_visual_servo_drag_step(
 
     on_phase("擷取基準棋盤...");
     let Ok((baseline_board, baseline_tray)) = capturer.capture_game_pair(profile, 1) else {
-        unsafe { CFRelease(source) };
         return VisualServoStepResult {
             debug_record: make_empty_record(start_x, start_y, true),
             samples: Vec::new(),
@@ -440,26 +373,25 @@ pub fn execute_visual_servo_drag_step(
     if pre_focus_click {
         let fx = board_region.left as f64 + board_region.width as f64 * 0.5;
         let fy = (board_region.top as f64 - 8.0).max(4.0);
-        warp_and_move(fx, fy);
+        mouse.warp_and_move(fx, fy);
         let _ = sleep_chk(25);
-        post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, fx, fy, 0, 0, 1);
+        mouse.left_down(fx, fy);
         let _ = sleep_chk(25);
-        post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, fx, fy, 0, 0, 1);
+        mouse.left_up(fx, fy);
         let _ = sleep_chk(90);
     }
 
     // 1. 移至槽位中心並長壓抓取
     on_phase("前往槽位抓取方塊...");
     let t_move = Instant::now();
-    warp_and_move(start_x, start_y);
+    mouse.warp_and_move(start_x, start_y);
     let _ = sleep_chk(40);
     let move_ms = t_move.elapsed().as_millis() as u64;
 
     let t_hold = Instant::now();
-    post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, start_x, start_y, 0, 0, 1);
+    mouse.left_down(start_x, start_y);
     if !sleep_chk(config.hold_ms.max(60)) {
-        post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, start_x, start_y, 0, 0, 1);
-        unsafe { CFRelease(source) };
+        mouse.left_up(start_x, start_y);
         return VisualServoStepResult {
             debug_record: make_empty_record(start_x, start_y, true),
             samples: Vec::new(),
@@ -495,14 +427,7 @@ pub fn execute_visual_servo_drag_step(
             let py = *cur_y + (clamped_y - *cur_y) * t;
             let ix = px.round() as i64;
             let iy = py.round() as i64;
-            post_mouse(
-                K_CG_EVENT_LEFT_MOUSE_DRAGGED,
-                px,
-                py,
-                ix - *prev_ix,
-                iy - *prev_iy,
-                1,
-            );
+            mouse.left_drag(px, py, ix - *prev_ix, iy - *prev_iy);
             *prev_ix = ix;
             *prev_iy = iy;
             *drag_steps += 1;
@@ -568,8 +493,7 @@ pub fn execute_visual_servo_drag_step(
     }
 
     let Some(mut last_state) = found_state else {
-        post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, cur_x, cur_y, 0, 0, 1);
-        unsafe { CFRelease(source) };
+        mouse.left_up(cur_x, cur_y);
         let reason = if abort.load(Ordering::Relaxed) {
             "使用者已取消".to_string()
         } else {
@@ -827,9 +751,8 @@ pub fn execute_visual_servo_drag_step(
     if !aborted {
         let _ = sleep_chk(config.settle_ms.clamp(20, 300));
     }
-    post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, cur_x, cur_y, 0, 0, 1);
+    mouse.left_up(cur_x, cur_y);
     let settle_ms = t_settle.elapsed().as_millis() as u64;
-    unsafe { CFRelease(source) };
 
     if let Some(reason) = failed_reason {
         let mut rec = make_empty_record(cur_x, cur_y, true);
@@ -928,8 +851,7 @@ pub fn execute_visual_servo_drag_step(
     }
 }
 
-/// 啟動 2 塊不同象限「視覺自動校正」背景執行緒（macOS）。
-#[cfg(target_os = "macos")]
+/// 啟動 2 塊不同象限「視覺自動校正」背景執行緒。
 pub fn spawn_visual_auto_calibration(
     profile: CalibrationProfile,
     board_region: Region,
@@ -1072,19 +994,5 @@ pub fn spawn_visual_auto_calibration(
                 reason: "樣本數不足，無法擬合校正參數".to_string(),
             });
         }
-    });
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn spawn_visual_auto_calibration(
-    _profile: CalibrationProfile,
-    _board_region: Region,
-    _tray_region: Region,
-    _base_config: AutoDragConfig,
-    _cancel: Arc<AtomicBool>,
-    tx: Sender<VisualCalibEvent>,
-) {
-    let _ = tx.send(VisualCalibEvent::Failed {
-        reason: "視覺自動校正目前僅支援 macOS（iPhone 鏡像）".to_string(),
     });
 }

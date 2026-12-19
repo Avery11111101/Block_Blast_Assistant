@@ -262,6 +262,20 @@ impl ScreenCapturer {
         }
     }
 
+    /// 擷取 Windows 主螢幕完整畫面，並回傳主螢幕座標範圍與影像（供框選底圖使用）。
+    #[cfg(windows)]
+    pub fn capture_main_display(&self) -> Result<(Region, BgrImage), String> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+        };
+
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
+        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
+        let region = Region::new(0, 0, w, h);
+        let img = self.capture_region(region)?;
+        Ok((region, img))
+    }
+
     /// 擷取 macOS 主螢幕完整畫面，並回傳主螢幕邏輯座標範圍與影像（供框選底圖使用）。
     #[cfg(target_os = "macos")]
     pub fn capture_main_display(&self) -> Result<(Region, BgrImage), String> {

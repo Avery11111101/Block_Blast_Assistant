@@ -1,24 +1,16 @@
-//! macOS 滑鼠事件合成：支援長壓方塊放大等待、平滑拖曳、格位偏移校準與訓練 Debug 紀錄。
+//! 跨平台滑鼠事件合成：支援長壓方塊放大等待、平滑拖曳、格位偏移校準與訓練 Debug 紀錄。
 
-use std::sync::atomic::AtomicBool;
-#[cfg(target_os = "macos")]
-use std::sync::atomic::Ordering;
-#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "macos")]
 use crate::automation::drag_debug::{
-    analyze_board_delta, compute_tray_slot_energy, DragStepDebugRecord,
+    analyze_board_delta, compute_tray_slot_energy, now_millis, AutoDragConfigSnapshot,
+    DragOutcomeTag, DragSessionDebugRecord, DragStepDebugRecord,
 };
-use crate::automation::drag_debug::{
-    now_millis, AutoDragConfigSnapshot, DragOutcomeTag, DragSessionDebugRecord,
-};
-#[cfg(target_os = "macos")]
+use crate::automation::mouse_driver::MouseDriver;
 use crate::capture::screen_capture::ScreenCapturer;
 use crate::models::{CalibrationProfile, DragMode, PlacementStep, Region, SolutionPlan};
-#[cfg(target_os = "macos")]
 use crate::vision::board_detector::BoardDetector;
 
 /// 自動拖曳參數（專為 iPhone 鏡像操作設計）。
@@ -107,7 +99,6 @@ pub fn compute_drag_points(
     compute_drag_points_with_gain(board_region, tray_region, step, offset_cells_y, 1.0, 1.0)
 }
 
-#[cfg(target_os = "macos")]
 fn sleep_interruptible(total_ms: u64, abort: &AtomicBool) -> bool {
     let mut elapsed = 0u64;
     while elapsed < total_ms {
@@ -122,7 +113,6 @@ fn sleep_interruptible(total_ms: u64, abort: &AtomicBool) -> bool {
 }
 
 /// 依序自動拖曳本輪所有步驟（按 Esc 或取消可立即中斷）。
-#[cfg(target_os = "macos")]
 pub fn execute_plan_drag(
     board_region: Region,
     tray_region: Region,
@@ -159,7 +149,6 @@ pub fn execute_plan_drag(
 }
 
 /// 執行自動拖曳並產出完整訓練 Debug 紀錄（含步驟耗時與視覺驗證比對）。
-#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 pub fn execute_plan_drag_with_debug(
     profile: &CalibrationProfile,
@@ -186,7 +175,6 @@ pub fn execute_plan_drag_with_debug(
 }
 
 /// 執行自動拖曳並即時回報浮空方塊追蹤覆蓋層，於「視覺相對放置」成功落地時自動微調並回傳更新後的參數。
-#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 pub fn execute_plan_drag_with_tracking(
     profile: &CalibrationProfile,
@@ -199,45 +187,6 @@ pub fn execute_plan_drag_with_tracking(
     abort: &AtomicBool,
     mut on_track: impl FnMut(crate::automation::visual_servo::VisualTrackOverlay),
 ) -> Result<(DragSessionDebugRecord, Option<AutoDragConfig>), String> {
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CGPoint {
-        x: f64,
-        y: f64,
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        fn CFRelease(cf: *const c_void);
-    }
-
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {
-        fn CGEventSourceCreate(state_id: u32) -> *const c_void;
-        fn CGEventCreateMouseEvent(
-            source: *const c_void,
-            mouse_type: u32,
-            mouse_cursor_position: CGPoint,
-            mouse_button: u32,
-        ) -> *const c_void;
-        fn CGEventSetIntegerValueField(event: *const c_void, field: u32, value: i64);
-        fn CGEventPost(tap: u32, event: *const c_void);
-        fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
-    }
-
-    const K_CG_EVENT_SOURCE_STATE_HID: u32 = 1;
-    const K_CG_HID_EVENT_TAP: u32 = 0;
-    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
-    const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
-    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
-    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
-    const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
-    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
-    const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
-    const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
-
     let session_id = now_millis();
     let total_planned_steps = if single_step_only {
         plan.steps.len().min(1)
@@ -245,36 +194,7 @@ pub fn execute_plan_drag_with_tracking(
         plan.steps.len()
     };
 
-    let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID) };
-    if source.is_null() {
-        return Err("無法建立 macOS 滑鼠事件來源，請確認「輔助使用」權限已開啟".to_string());
-    }
-
-    let post_mouse = |event_type: u32, x: f64, y: f64, dx: i64, dy: i64, click_state: i64| unsafe {
-        let ev = CGEventCreateMouseEvent(
-            source,
-            event_type,
-            CGPoint { x, y },
-            K_CG_MOUSE_BUTTON_LEFT,
-        );
-        if !ev.is_null() {
-            if click_state > 0 {
-                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
-            }
-            if dx != 0 || dy != 0 {
-                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
-                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
-            }
-            CGEventPost(K_CG_HID_EVENT_TAP, ev);
-            CFRelease(ev);
-        }
-    };
-
-    let warp_and_move = |x: f64, y: f64| unsafe {
-        let _ = CGWarpMouseCursorPosition(CGPoint { x, y });
-        post_mouse(K_CG_EVENT_MOUSE_MOVED, x, y, 0, 0, 0);
-    };
-
+    let mouse = MouseDriver::new()?;
     let capturer = ScreenCapturer::new();
     let detector = BoardDetector::default();
     let mut pre_focus_done = false;
@@ -334,11 +254,11 @@ pub fn execute_plan_drag_with_tracking(
         if config.pre_focus_click && !pre_focus_done {
             let fx = board_region.left as f64 + board_region.width as f64 * 0.5;
             let fy = (board_region.top as f64 - 8.0).max(4.0);
-            warp_and_move(fx, fy);
+            mouse.warp_and_move(fx, fy);
             let _ = sleep_interruptible(25, abort);
-            post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, fx, fy, 0, 0, 1);
+            mouse.left_down(fx, fy);
             let _ = sleep_interruptible(25, abort);
-            post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, fx, fy, 0, 0, 1);
+            mouse.left_up(fx, fy);
             let _ = sleep_interruptible(90, abort);
             pre_focus_done = true;
             did_focus_click = true;
@@ -366,18 +286,18 @@ pub fn execute_plan_drag_with_tracking(
 
         // 1. 移動到槽位中心（同步系統游標位置）並按下左鍵
         let t_move_start = Instant::now();
-        warp_and_move(sx, sy);
+        mouse.warp_and_move(sx, sy);
         if !sleep_interruptible(40, abort) {
             break;
         }
         let move_ms = t_move_start.elapsed().as_millis() as u64;
 
         let t_hold_start = Instant::now();
-        post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, sx, sy, 0, 0, 1);
+        mouse.left_down(sx, sy);
 
         // 2. 長壓等待遊戲感應抓取
         if !sleep_interruptible(config.hold_ms.max(40), abort) {
-            post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, sx, sy, 0, 0, 1);
+            mouse.left_up(sx, sy);
             break;
         }
         let down_hold_ms = t_hold_start.elapsed().as_millis() as u64;
@@ -395,7 +315,7 @@ pub fn execute_plan_drag_with_tracking(
         let nudge_y = sy - 3.0;
         let nudge_iy = nudge_y.round() as i64;
         let nudge_dy = nudge_iy - prev_iy;
-        post_mouse(K_CG_EVENT_LEFT_MOUSE_DRAGGED, sx, nudge_y, 0, nudge_dy, 1);
+        mouse.left_drag(sx, nudge_y, 0, nudge_dy);
         let mut last_y = nudge_y;
         prev_iy = nudge_iy;
         let _ = sleep_interruptible(16, abort);
@@ -414,7 +334,7 @@ pub fn execute_plan_drag_with_tracking(
             let cur_iy = last_y.round() as i64;
             let dx = cur_ix - prev_ix;
             let dy = cur_iy - prev_iy;
-            post_mouse(K_CG_EVENT_LEFT_MOUSE_DRAGGED, last_x, last_y, dx, dy, 1);
+            mouse.left_drag(last_x, last_y, dx, dy);
             prev_ix = cur_ix;
             prev_iy = cur_iy;
             if !sleep_interruptible(step_ms, abort) {
@@ -425,7 +345,7 @@ pub fn execute_plan_drag_with_tracking(
         let drag_ms = t_drag_start.elapsed().as_millis() as u64;
 
         if aborted {
-            post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, last_x, last_y, 0, 0, 1);
+            mouse.left_up(last_x, last_y);
             step_records.push(DragStepDebugRecord {
                 step_index: idx,
                 slot_index: slot_idx,
@@ -458,7 +378,7 @@ pub fn execute_plan_drag_with_tracking(
         // 4. 末端微停頓對齊後放開
         let t_settle_start = Instant::now();
         let _ = sleep_interruptible(config.settle_ms.clamp(20, 300), abort);
-        post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, tx, ty, 0, 0, 1);
+        mouse.left_up(tx, ty);
         let settle_ms = t_settle_start.elapsed().as_millis() as u64;
         completed += 1;
 
@@ -521,10 +441,6 @@ pub fn execute_plan_drag_with_tracking(
         }
     }
 
-    unsafe {
-        CFRelease(source);
-    }
-
     Ok((
         DragSessionDebugRecord {
             session_id,
@@ -543,76 +459,5 @@ pub fn execute_plan_drag_with_tracking(
             steps: step_records,
         },
         updated_config,
-    ))
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn execute_plan_drag(
-    _board_region: Region,
-    _tray_region: Region,
-    _plan: &SolutionPlan,
-    _config: AutoDragConfig,
-    _abort: &AtomicBool,
-) -> Result<usize, String> {
-    Err("自動拖曳目前僅支援 macOS（iPhone 鏡像）".to_string())
-}
-
-#[cfg(not(target_os = "macos"))]
-#[allow(clippy::too_many_arguments)]
-pub fn execute_plan_drag_with_debug(
-    profile: &CalibrationProfile,
-    board_region: Region,
-    tray_region: Region,
-    plan: &SolutionPlan,
-    config: AutoDragConfig,
-    single_step_only: bool,
-    verify_capture: bool,
-    abort: &AtomicBool,
-) -> Result<DragSessionDebugRecord, String> {
-    let (session, _) = execute_plan_drag_with_tracking(
-        profile,
-        board_region,
-        tray_region,
-        plan,
-        config,
-        single_step_only,
-        verify_capture,
-        abort,
-        |_| {},
-    )?;
-    Ok(session)
-}
-
-#[cfg(not(target_os = "macos"))]
-#[allow(clippy::too_many_arguments)]
-pub fn execute_plan_drag_with_tracking(
-    profile: &CalibrationProfile,
-    board_region: Region,
-    tray_region: Region,
-    plan: &SolutionPlan,
-    config: AutoDragConfig,
-    single_step_only: bool,
-    _verify_capture: bool,
-    _abort: &AtomicBool,
-    _on_track: impl FnMut(crate::automation::visual_servo::VisualTrackOverlay),
-) -> Result<(DragSessionDebugRecord, Option<AutoDragConfig>), String> {
-    Ok((
-        DragSessionDebugRecord {
-            session_id: now_millis(),
-            os: std::env::consts::OS.to_string(),
-            arch: std::env::consts::ARCH.to_string(),
-            window_title: profile.window_title.clone(),
-            relative_to_window: profile.relative_to_window,
-            board_region,
-            tray_region,
-            config: AutoDragConfigSnapshot::from_config(config, single_step_only),
-            completed_steps: 0,
-            total_planned_steps: plan.steps.len(),
-            error: Some("自動拖曳目前僅支援 macOS（iPhone 鏡像）".to_string()),
-            user_tag: DragOutcomeTag::Untagged,
-            user_note: String::new(),
-            steps: Vec::new(),
-        },
-        None,
     ))
 }

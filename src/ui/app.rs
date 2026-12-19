@@ -8,27 +8,17 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Rounding, Stroke, Vec2};
 
-#[cfg(target_os = "macos")]
 use crate::automation::drag_debug::{
-    export_human_readable_report, format_human_readable_report, update_session_tag,
+    append_drag_session, export_human_readable_report, format_human_readable_report,
+    load_recent_drag_sessions, update_session_tag, DragSessionDebugRecord,
 };
-use crate::automation::drag_debug::{
-    append_drag_session, load_recent_drag_sessions, DragSessionDebugRecord,
-};
-#[cfg(target_os = "macos")]
 use crate::automation::manual_trainer::{
     pick_training_target, spawn_manual_drag_watcher, summarize_training_samples, ManualDragSample,
     ManualTrainEvent, ManualTrainingTarget,
 };
-#[cfg(not(target_os = "macos"))]
-use crate::automation::manual_trainer::{
-    ManualDragSample, ManualTrainEvent, ManualTrainingTarget,
-};
 use crate::automation::mouse_drag::{execute_plan_drag_with_tracking, AutoDragConfig};
-#[cfg(target_os = "macos")]
-use crate::automation::visual_servo::spawn_visual_auto_calibration;
 use crate::automation::visual_servo::{
-    CalibrationTarget, VisualCalibEvent, VisualTrackOverlay,
+    spawn_visual_auto_calibration, CalibrationTarget, VisualCalibEvent, VisualTrackOverlay,
 };
 #[cfg(target_os = "macos")]
 use crate::capture::mac_permissions::{
@@ -46,18 +36,14 @@ use crate::models::{
 };
 use crate::solver::search::BlockBlastSolver;
 use crate::ui::board_canvas::draw_board_canvas;
-#[cfg(target_os = "macos")]
 use crate::ui::drag_debug_panel::{
     draw_drag_debug_panel, DragDebugAction, ManualTrainingView, VisualCalibView,
 };
 use crate::ui::fonts::configure_chinese_fonts;
 use crate::ui::hotkey_listener::{start_hotkey_listener, HotkeyEvent};
-#[cfg(target_os = "macos")]
 use crate::ui::mac_overlay::{show_mac_overlay_viewport, MacOverlayCalibration};
 #[cfg(target_os = "macos")]
 use crate::ui::mac_permission_gate::{draw_mac_permission_gate, MacPermissionAction};
-#[cfg(windows)]
-use crate::ui::region_selector::select_screen_region;
 use crate::ui::tray_panel::{draw_shape_editor_window, draw_tray_panel, ShapeEditorState};
 use crate::vision::block_detector::BlockDetector;
 use crate::vision::board_detector::BoardDetector;
@@ -162,9 +148,7 @@ pub struct AssistantApp {
     window_titles: Vec<String>,
     status_text: String,
     calibrating: bool,
-    #[cfg(target_os = "macos")]
     pending_mac_overlay: Option<(Instant, bool)>,
-    #[cfg(target_os = "macos")]
     mac_overlay: Option<MacOverlayCalibration>,
     mac_permissions: MacPermissionStatus,
     #[allow(dead_code)]
@@ -317,9 +301,7 @@ impl AssistantApp {
             window_titles: Vec::new(),
             status_text,
             calibrating: false,
-            #[cfg(target_os = "macos")]
             pending_mac_overlay: None,
-            #[cfg(target_os = "macos")]
             mac_overlay: None,
             mac_permissions,
             services_started: permissions_ready,
@@ -440,57 +422,12 @@ impl AssistantApp {
         // 暫時最小化輔助視窗避免遮擋遊戲畫面
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             self.pending_mac_overlay =
                 Some((Instant::now() + Duration::from_millis(260), was_auto));
             ctx.request_repaint_after(Duration::from_millis(270));
             return;
-        }
-
-        #[cfg(windows)]
-        {
-            let selected_title = self.selected_window.clone();
-            let detect_hz = self.detect_hz;
-            let recalc_interval_sec = self.recalc_interval_sec;
-            let drag_hold_ms = self.drag_hold_ms;
-            let drag_duration_ms = self.drag_duration_ms;
-            let drag_offset_cells_y = self.drag_offset_cells_y;
-            let drag_gain_x = self.drag_gain_x;
-            let drag_gain_y = self.drag_gain_y;
-            let drag_mode = self.drag_mode;
-            let tx = self.ui_tx.clone();
-            let repaint_ctx = ctx.clone();
-
-            thread::spawn(move || {
-                // 等待視窗完成最小化動畫
-                thread::sleep(Duration::from_millis(160));
-
-                let board_reg = select_screen_region("步驟 1/2：請緊貼邊緣框選「8×8 棋盤」範圍");
-                let tray_reg = board_reg.and_then(|_| {
-                    select_screen_region("步驟 2/2：請框選「下方三個待放方塊」的完整區域")
-                });
-
-                let new_profile = build_calibrated_profile(
-                    board_reg,
-                    tray_reg,
-                    &selected_title,
-                    detect_hz,
-                    recalc_interval_sec,
-                    drag_hold_ms,
-                    drag_duration_ms,
-                    drag_offset_cells_y,
-                    drag_gain_x,
-                    drag_gain_y,
-                    drag_mode,
-                );
-
-                let _ = tx.send(UiMessage::CalibrationDone {
-                    profile: new_profile,
-                    restore_auto: was_auto,
-                });
-                repaint_ctx.request_repaint();
-            });
         }
 
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -593,7 +530,6 @@ impl AssistantApp {
         });
     }
 
-    #[cfg(target_os = "macos")]
     fn start_manual_training(&mut self, ctx: &egui::Context) {
         self.manual_training_cancel.store(true, Ordering::Release);
         self.manual_training_active = true;
@@ -604,7 +540,6 @@ impl AssistantApp {
         self.arm_next_manual_training_step(ctx);
     }
 
-    #[cfg(target_os = "macos")]
     fn arm_next_manual_training_step(&mut self, ctx: &egui::Context) {
         let (Some(profile), Some(detection)) = (self.profile.clone(), self.detection.clone()) else {
             self.cancel_manual_training("缺少校準設定或棋盤辨識結果，無法進行訓練");
@@ -655,7 +590,6 @@ impl AssistantApp {
         );
     }
 
-    #[cfg(target_os = "macos")]
     fn cancel_manual_training(&mut self, msg: &str) {
         self.manual_training_cancel.store(true, Ordering::Release);
         self.manual_training_active = false;
@@ -664,7 +598,6 @@ impl AssistantApp {
         self.status_text = msg.to_string();
     }
 
-    #[cfg(target_os = "macos")]
     fn finish_manual_training(&mut self) {
         self.manual_training_cancel.store(true, Ordering::Release);
         self.manual_training_active = false;
@@ -703,7 +636,6 @@ impl AssistantApp {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn start_visual_calibration(&mut self, ctx: &egui::Context) {
         let Some(profile_clone) = self.profile.clone() else {
             self.status_text = "缺少校準設定，無法啟動視覺自動校正".to_string();
@@ -762,7 +694,6 @@ impl AssistantApp {
         });
     }
 
-    #[cfg(target_os = "macos")]
     fn cancel_visual_calibration(&mut self, msg: &str) {
         self.visual_calib_cancel.store(true, Ordering::Release);
         self.visual_calib_active = false;
@@ -837,7 +768,6 @@ impl AssistantApp {
                     self.plan = plan;
                     self.update_status_from_plan();
                     if self.manual_training_active && self.manual_training_target.is_none() {
-                        #[cfg(target_os = "macos")]
                         self.arm_next_manual_training_step(ctx);
                     } else if self.auto_play_enabled
                         && has_plan
@@ -848,9 +778,7 @@ impl AssistantApp {
                         self.trigger_auto_drag(ctx, false);
                     }
                 }
-                #[allow(unused_variables)]
                 UiMessage::ManualTrainEvent(ev) => {
-                    #[cfg(target_os = "macos")]
                     match ev {
                         ManualTrainEvent::SampleRecorded(sample) => {
                             if self.manual_training_active {
@@ -1021,8 +949,8 @@ impl AssistantApp {
             }
         }
 
-        // macOS 延遲擷取主螢幕截圖後開啟全螢幕框選底圖
-        #[cfg(target_os = "macos")]
+        // 延遲擷取主螢幕截圖後開啟等比縮放框選預覽底圖
+        #[cfg(any(target_os = "macos", windows))]
         if let Some((deadline, restore_auto)) = self.pending_mac_overlay {
             if Instant::now() >= deadline {
                 self.pending_mac_overlay = None;
@@ -1354,13 +1282,12 @@ impl eframe::App for AssistantApp {
                             });
                         });
 
-                        #[cfg(target_os = "macos")]
                         {
                             ui.add_space(6.0);
                             ui.separator();
                             ui.add_space(4.0);
 
-                            // macOS iPhone 鏡像自動拖曳控制列
+                            // 自動拖曳控制列（macOS / Windows 共用）
                             let is_dragging = self.auto_play_running.load(Ordering::Acquire);
                             ui.horizontal(|ui| {
                                 ui.checkbox(
@@ -1802,8 +1729,7 @@ impl eframe::App for AssistantApp {
             self.recompute_from_current_state();
         }
 
-        // macOS 全螢幕半透明框選覆蓋層
-        #[cfg(target_os = "macos")]
+        // 等比縮放截圖預覽框選覆蓋層
         self.render_mac_overlay(ctx);
     }
 
@@ -1812,7 +1738,6 @@ impl eframe::App for AssistantApp {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl AssistantApp {
     fn render_mac_overlay(&mut self, ctx: &egui::Context) {
         let Some(mut overlay) = self.mac_overlay.take() else {

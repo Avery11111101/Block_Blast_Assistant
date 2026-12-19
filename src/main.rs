@@ -12,14 +12,7 @@ fn main() -> eframe::Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_title("8×8 方塊消除指引助手")
         .with_icon(create_app_icon())
-        .with_inner_size([
-            440.0,
-            if cfg!(target_os = "macos") {
-                830.0
-            } else {
-                760.0
-            },
-        ])
+        .with_inner_size([440.0, 830.0])
         .with_min_inner_size([360.0, 520.0])
         .with_resizable(true);
 
