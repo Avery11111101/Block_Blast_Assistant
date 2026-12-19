@@ -1,0 +1,784 @@
+//! 獨立輔助視窗主控台（整合擷取、穩定監控、跨主題辨識、求解與互動修正）。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use egui::{Color32, Rounding, Stroke, Vec2};
+
+use crate::capture::screen_capture::ScreenCapturer;
+use crate::capture::stability::FrameStabilityDetector;
+use crate::capture::window_tracker::{find_window_by_title, list_visible_windows};
+use crate::config::profile_store::{load_profile, save_profile};
+use crate::models::{
+    BlockShape, BoardDetection, CalibrationProfile, ColorCalibration, Region, SolutionPlan,
+};
+use crate::solver::search::BlockBlastSolver;
+use crate::ui::board_canvas::draw_board_canvas;
+use crate::ui::fonts::configure_chinese_fonts;
+use crate::ui::hotkey_listener::{start_hotkey_listener, HotkeyEvent};
+use crate::ui::region_selector::select_screen_region;
+use crate::ui::tray_panel::{draw_shape_editor_window, draw_tray_panel, ShapeEditorState};
+use crate::vision::block_detector::BlockDetector;
+use crate::vision::board_detector::BoardDetector;
+use crate::vision::color_model::{adaptive_calibrate_colors, auto_calibrate_colors};
+
+const APP_TITLE: &str = "8×8 方塊消除指引助手";
+const FULLSCREEN_LABEL: &str = "（全螢幕固定座標）";
+
+const BG_ROOT: Color32 = Color32::from_rgb(11, 17, 32);
+const BG_PANEL: Color32 = Color32::from_rgb(30, 41, 59);
+const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+
+#[derive(Debug, Clone)]
+struct SharedRuntime {
+    profile: Option<CalibrationProfile>,
+    last_colors: Option<ColorCalibration>,
+    auto_enabled: bool,
+    detect_hz: f32,
+    reset_stability: bool,
+}
+
+enum UiMessage {
+    Status(String),
+    SolveResult {
+        detection: BoardDetection,
+        tray_shapes: [Option<BlockShape>; 3],
+        plan: Option<SolutionPlan>,
+    },
+    CalibrationDone {
+        profile: Option<CalibrationProfile>,
+        restore_auto: bool,
+    },
+}
+
+/// 8×8 方塊消除獨立輔助視窗應用程式。
+pub struct AssistantApp {
+    solver: BlockBlastSolver,
+
+    // UI 狀態
+    profile: Option<CalibrationProfile>,
+    detection: Option<BoardDetection>,
+    tray_shapes: [Option<BlockShape>; 3],
+    plan: Option<SolutionPlan>,
+    view_mode: usize,
+    topmost: bool,
+    auto_enabled: bool,
+    detect_hz: f32,
+    selected_window: String,
+    window_titles: Vec<String>,
+    status_text: String,
+    calibrating: bool,
+    editor: Option<ShapeEditorState>,
+    pending_profile_save_at: Option<Instant>,
+
+    // 背景執行緒通訊
+    shared: Arc<Mutex<SharedRuntime>>,
+    busy: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    ui_tx: Sender<UiMessage>,
+    ui_rx: Receiver<UiMessage>,
+    hotkey_rx: Receiver<HotkeyEvent>,
+}
+
+impl AssistantApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        configure_chinese_fonts(&cc.egui_ctx);
+
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = BG_ROOT;
+        visuals.window_fill = BG_PANEL;
+        cc.egui_ctx.set_visuals(visuals);
+
+        let profile = load_profile(None);
+        let detect_hz = profile.as_ref().map_or(5.0, |p| p.detect_hz);
+        let last_colors = profile.as_ref().map(|p| p.colors);
+        let selected_window = profile
+            .as_ref()
+            .filter(|p| p.relative_to_window)
+            .and_then(|p| p.window_title.clone())
+            .unwrap_or_else(|| FULLSCREEN_LABEL.to_string());
+
+        let status_text = if profile.is_some() {
+            "已載入校準設定，按 F8 手動辨識或開啟自動追蹤".to_string()
+        } else {
+            "請先點擊「框選校準」指定遊戲棋盤與下方三塊區域".to_string()
+        };
+
+        let shared = Arc::new(Mutex::new(SharedRuntime {
+            profile: profile.clone(),
+            last_colors,
+            auto_enabled: false,
+            detect_hz,
+            reset_stability: false,
+        }));
+        let busy = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (hotkey_tx, hotkey_rx) = mpsc::channel();
+
+        start_hotkey_listener(hotkey_tx, Arc::clone(&stop_flag), cc.egui_ctx.clone());
+        spawn_auto_monitor(
+            Arc::clone(&shared),
+            Arc::clone(&busy),
+            Arc::clone(&stop_flag),
+            ui_tx.clone(),
+            cc.egui_ctx.clone(),
+        );
+
+        let mut app = Self {
+            solver: BlockBlastSolver::default(),
+            profile,
+            detection: None,
+            tray_shapes: [None, None, None],
+            plan: None,
+            view_mode: 0,
+            topmost: true,
+            auto_enabled: false,
+            detect_hz,
+            selected_window,
+            window_titles: Vec::new(),
+            status_text,
+            calibrating: false,
+            editor: None,
+            pending_profile_save_at: None,
+            shared,
+            busy,
+            stop_flag,
+            ui_tx,
+            ui_rx,
+            hotkey_rx,
+        };
+        app.refresh_window_list();
+        app
+    }
+
+    fn refresh_window_list(&mut self) {
+        let windows = list_visible_windows();
+        let mut titles = vec![FULLSCREEN_LABEL.to_string()];
+        for w in windows {
+            if w.title != APP_TITLE {
+                titles.push(w.title);
+            }
+        }
+        if !titles.contains(&self.selected_window) {
+            self.selected_window = FULLSCREEN_LABEL.to_string();
+        }
+        self.window_titles = titles;
+    }
+
+    fn sync_shared(&self, reset_stability: bool) {
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.profile = self.profile.clone();
+            guard.auto_enabled = self.auto_enabled;
+            guard.detect_hz = self.detect_hz;
+            if reset_stability {
+                guard.reset_stability = true;
+            }
+        }
+    }
+
+    fn toggle_auto(&mut self) {
+        self.auto_enabled = !self.auto_enabled;
+        self.sync_shared(true);
+        if self.auto_enabled {
+            self.status_text = "自動追蹤已開啟：等待遊戲畫面穩定後自動更新".to_string();
+        } else {
+            self.status_text = "自動追蹤已暫停（可按 F8 手動計算）".to_string();
+        }
+    }
+
+    fn trigger_manual_capture(&mut self, ctx: &egui::Context) {
+        if self.profile.is_none() {
+            self.status_text = "尚未校準：請先點擊「框選校準」指定棋盤與下方三塊區域".to_string();
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let busy = Arc::clone(&self.busy);
+        let tx = self.ui_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        thread::spawn(move || {
+            run_capture_and_solve(&shared, &busy, &tx, &repaint_ctx);
+        });
+    }
+
+    fn start_calibration(&mut self, ctx: &egui::Context) {
+        if self.calibrating {
+            return;
+        }
+        self.calibrating = true;
+        let was_auto = self.auto_enabled;
+        self.auto_enabled = false;
+        self.sync_shared(true);
+        self.status_text = "請在螢幕上拖曳框選 8×8 棋盤與下方三塊區...".to_string();
+
+        // 暫時最小化輔助視窗避免遮擋遊戲畫面
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+
+        let selected_title = self.selected_window.clone();
+        let detect_hz = self.detect_hz;
+        let tx = self.ui_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        thread::spawn(move || {
+            // 等待視窗完成最小化動畫
+            thread::sleep(Duration::from_millis(160));
+
+            let board_reg = select_screen_region("步驟 1/2：請緊貼邊緣框選「8×8 棋盤」範圍");
+            let tray_reg = board_reg.and_then(|_| {
+                select_screen_region("步驟 2/2：請框選「下方三個待放方塊」的完整區域")
+            });
+
+            let new_profile = match (board_reg, tray_reg) {
+                (Some(abs_board), Some(abs_tray)) => {
+                    let capturer = ScreenCapturer::new();
+                    let colors = match (
+                        capturer.capture_fused(abs_board, 3, 25),
+                        capturer.capture_fused(abs_tray, 3, 25),
+                    ) {
+                        (Ok(b_img), Ok(t_img)) => auto_calibrate_colors(&b_img, &t_img),
+                        _ => ColorCalibration::default(),
+                    };
+
+                    let win_info = if selected_title != FULLSCREEN_LABEL {
+                        find_window_by_title(&selected_title)
+                    } else {
+                        None
+                    };
+
+                    let profile = if let Some(win) = win_info {
+                        CalibrationProfile {
+                            window_title: Some(win.title),
+                            relative_to_window: true,
+                            detect_hz,
+                            board_region: abs_board.offset(-win.region.left, -win.region.top),
+                            tray_region: abs_tray.offset(-win.region.left, -win.region.top),
+                            colors,
+                        }
+                    } else {
+                        CalibrationProfile {
+                            window_title: None,
+                            relative_to_window: false,
+                            detect_hz,
+                            board_region: abs_board,
+                            tray_region: abs_tray,
+                            colors,
+                        }
+                    };
+                    let _ = save_profile(&profile, None);
+                    Some(profile)
+                }
+                _ => None,
+            };
+
+            let _ = tx.send(UiMessage::CalibrationDone {
+                profile: new_profile,
+                restore_auto: was_auto,
+            });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn recompute_from_current_state(&mut self) {
+        let det = self
+            .detection
+            .get_or_insert_with(BoardDetection::empty);
+        self.plan = self.solver.solve(det.to_bitboard(), &self.tray_shapes);
+        self.update_status_from_plan();
+    }
+
+    fn update_status_from_plan(&mut self) {
+        let active_count = self
+            .tray_shapes
+            .iter()
+            .filter(|s| s.as_ref().is_some_and(|x| x.size() > 0))
+            .count();
+        if active_count == 0 {
+            self.status_text = "等待新方塊出現或點擊下方槽位手動修正".to_string();
+        } else if let Some(ref plan) = self.plan {
+            let order: Vec<String> = plan
+                .steps
+                .iter()
+                .map(|s| format!("槽位{}", s.slot_index + 1))
+                .collect();
+            self.status_text = format!(
+                "建議順序：{}（可切換步驟 1/2/3 檢視消除細節）",
+                order.join(" → ")
+            );
+        } else {
+            self.status_text = "若辨識有誤差，請點擊棋盤格或下方方塊修正".to_string();
+        }
+    }
+
+    fn poll_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.hotkey_rx.try_recv() {
+            match ev {
+                HotkeyEvent::ManualSolve => self.trigger_manual_capture(ctx),
+                HotkeyEvent::ToggleAuto => self.toggle_auto(),
+            }
+        }
+
+        while let Ok(msg) = self.ui_rx.try_recv() {
+            match msg {
+                UiMessage::Status(s) => self.status_text = s,
+                UiMessage::SolveResult {
+                    detection,
+                    tray_shapes,
+                    plan,
+                } => {
+                    self.detection = Some(detection);
+                    self.tray_shapes = tray_shapes;
+                    self.plan = plan;
+                    self.update_status_from_plan();
+                }
+                UiMessage::CalibrationDone {
+                    profile,
+                    restore_auto,
+                } => {
+                    self.calibrating = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+
+                    if let Some(p) = profile {
+                        let colors = p.colors;
+                        self.profile = Some(p);
+                        if let Ok(mut guard) = self.shared.lock() {
+                            guard.profile = self.profile.clone();
+                            guard.last_colors = Some(colors);
+                            guard.reset_stability = true;
+                        }
+                        self.status_text = "校準完成並已儲存！正在進行首次辨識與計算...".to_string();
+                        self.trigger_manual_capture(ctx);
+                    } else {
+                        self.auto_enabled = restore_auto;
+                        self.sync_shared(true);
+                        self.status_text = "已取消校準".to_string();
+                    }
+                }
+            }
+        }
+
+        // Debounce 寫回辨識頻率至設定檔
+        if let Some(deadline) = self.pending_profile_save_at {
+            if Instant::now() >= deadline {
+                self.pending_profile_save_at = None;
+                if let Some(ref p) = self.profile {
+                    let _ = save_profile(p, None);
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+    }
+}
+
+impl eframe::App for AssistantApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events(ctx);
+
+        // 底部狀態列
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(15, 23, 42))
+                    .inner_margin(egui::Margin::symmetric(10.0, 5.0)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(&self.status_text)
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_ROOT)
+                    .inner_margin(egui::Margin::same(8.0)),
+            )
+            .show(ctx, |ui| {
+                // 1. 頂部控制面板
+                egui::Frame::none()
+                    .fill(BG_PANEL)
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(egui::Margin::same(8.0))
+                    .show(ui, |ui| {
+                        // Row 1: 綁定視窗與置頂
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("綁定視窗：").size(12.0).color(TEXT_MUTED));
+                            egui::ComboBox::from_id_salt("window_selector")
+                                .width(195.0)
+                                .selected_text(&self.selected_window)
+                                .show_ui(ui, |ui| {
+                                    for title in &self.window_titles {
+                                        ui.selectable_value(
+                                            &mut self.selected_window,
+                                            title.clone(),
+                                            title,
+                                        );
+                                    }
+                                });
+
+                            if ui.button("↻").on_hover_text("重新整理視窗清單").clicked() {
+                                self.refresh_window_list();
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.checkbox(&mut self.topmost, "置頂").changed() {
+                                    let level = if self.topmost {
+                                        egui::WindowLevel::AlwaysOnTop
+                                    } else {
+                                        egui::WindowLevel::Normal
+                                    };
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                                        level,
+                                    ));
+                                }
+                            });
+                        });
+
+                        ui.add_space(6.0);
+
+                        // Row 2: 框選校準 / 立即計算 / 自動追蹤
+                        ui.horizontal(|ui| {
+                            let cal_btn = egui::Button::new(
+                                egui::RichText::new("📐 框選校準")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(2, 132, 199));
+                            if ui.add_enabled(!self.calibrating, cal_btn).clicked() {
+                                self.start_calibration(ctx);
+                            }
+
+                            let solve_btn = egui::Button::new(
+                                egui::RichText::new("🔍 立即計算 (F8)")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(22, 163, 74));
+                            if ui.add_enabled(!self.calibrating, solve_btn).clicked() {
+                                self.trigger_manual_capture(ctx);
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let prev = self.auto_enabled;
+                                ui.checkbox(
+                                    &mut self.auto_enabled,
+                                    egui::RichText::new("自動追蹤 (F9)")
+                                        .strong()
+                                        .color(Color32::from_rgb(56, 189, 248)),
+                                );
+                                if self.auto_enabled != prev {
+                                    self.sync_shared(true);
+                                    self.status_text = if self.auto_enabled {
+                                        "自動追蹤已開啟：等待遊戲畫面穩定後自動更新".to_string()
+                                    } else {
+                                        "自動追蹤已暫停（可按 F8 手動計算）".to_string()
+                                    };
+                                }
+                            });
+                        });
+
+                        ui.add_space(6.0);
+
+                        // Row 3: 辨識頻率滑桿 (0.5 ~ 10.0 Hz)
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("辨識頻率：").size(12.0).color(TEXT_MUTED));
+                            let slider = egui::Slider::new(&mut self.detect_hz, 0.5..=10.0)
+                                .step_by(0.5)
+                                .show_value(false);
+                            if ui.add(slider).changed() {
+                                self.detect_hz = self.detect_hz.clamp(0.5, 10.0);
+                                if let Some(ref mut p) = self.profile {
+                                    p.detect_hz = self.detect_hz;
+                                    self.pending_profile_save_at =
+                                        Some(Instant::now() + Duration::from_millis(400));
+                                }
+                                self.sync_shared(false);
+                            }
+                            let interval = 1.0 / self.detect_hz.max(0.5);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.1} Hz ({:.2}s)",
+                                        self.detect_hz, interval
+                                    ))
+                                    .strong()
+                                    .color(Color32::from_rgb(56, 189, 248)),
+                                );
+                            });
+                        });
+                    });
+
+                ui.add_space(6.0);
+
+                // 2. 求解摘要
+                let active_count = self
+                    .tray_shapes
+                    .iter()
+                    .filter(|s| s.as_ref().is_some_and(|x| x.size() > 0))
+                    .count();
+                let (summary_text, summary_color) = if active_count == 0 && self.detection.is_none()
+                {
+                    (
+                        "尚未計算放置方案".to_string(),
+                        Color32::from_rgb(56, 189, 248),
+                    )
+                } else if active_count == 0 {
+                    (
+                        "未偵測到下方待放方塊（可點擊槽位手動設定）".to_string(),
+                        Color32::from_rgb(250, 204, 21),
+                    )
+                } else if let Some(ref plan) = self.plan {
+                    let combo_tag = if plan.total_lines_cleared > 0 {
+                        "🔥 維持 Combo"
+                    } else {
+                        "🛡️ 保命佈局"
+                    };
+                    let clear_tag = if plan.is_all_clear {
+                        " ｜ 🌟 全清！"
+                    } else {
+                        ""
+                    };
+                    (
+                        format!(
+                            "{combo_tag} ｜ 預計消除 {} 排{clear_tag} ｜ {:.1} ms",
+                            plan.total_lines_cleared, plan.elapsed_ms
+                        ),
+                        if plan.total_lines_cleared > 0 {
+                            Color32::from_rgb(74, 222, 128)
+                        } else {
+                            Color32::from_rgb(56, 189, 248)
+                        },
+                    )
+                } else {
+                    (
+                        "⚠️ 本回合無可行解（三塊無法全部放入）".to_string(),
+                        Color32::from_rgb(248, 113, 113),
+                    )
+                };
+
+                ui.label(
+                    egui::RichText::new(summary_text)
+                        .size(13.5)
+                        .strong()
+                        .color(summary_color),
+                );
+
+                ui.add_space(4.0);
+
+                // 檢視模式切換
+                ui.columns(4, |cols| {
+                    let labels = ["總覽 1→2→3", "步驟 1", "步驟 2", "步驟 3"];
+                    for (idx, label) in labels.iter().enumerate() {
+                        let active = self.view_mode == idx;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(*label)
+                                .size(12.0)
+                                .strong()
+                                .color(if active { Color32::WHITE } else { TEXT_MUTED }),
+                        )
+                        .fill(if active {
+                            Color32::from_rgb(2, 132, 199)
+                        } else {
+                            BG_PANEL
+                        })
+                        .stroke(Stroke::NONE);
+                        if cols[idx]
+                            .add_sized(Vec2::new(cols[idx].available_width(), 26.0), btn)
+                            .clicked()
+                        {
+                            self.view_mode = idx;
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // 3. 互動式 8×8 棋盤畫布
+                let mut toggled_cell = None;
+                ui.vertical_centered(|ui| {
+                    toggled_cell = draw_board_canvas(
+                        ui,
+                        self.detection.as_ref(),
+                        self.plan.as_ref(),
+                        self.view_mode,
+                        44.0,
+                    );
+                });
+                if let Some((r, c)) = toggled_cell {
+                    let det = self.detection.get_or_insert_with(BoardDetection::empty);
+                    det.grid[r][c] = !det.grid[r][c];
+                    det.confidences[r][c] = 1.0;
+                    self.recompute_from_current_state();
+                }
+
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "💡 辨識若有誤差：直接點擊上方棋盤格翻轉，或點擊下方方塊修正即刻重算",
+                        )
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                    );
+                });
+
+                ui.add_space(4.0);
+
+                // 4. 下方三槽位面板
+                if let Some(slot_idx) =
+                    draw_tray_panel(ui, &self.tray_shapes, self.plan.as_ref())
+                {
+                    self.editor =
+                        Some(ShapeEditorState::open(slot_idx, self.tray_shapes[slot_idx].as_ref()));
+                }
+            });
+
+        // 5×5 方塊手動編輯彈窗
+        if let Some((slot_idx, new_shape)) = draw_shape_editor_window(ctx, &mut self.editor) {
+            self.tray_shapes[slot_idx] = new_shape;
+            self.recompute_from_current_state();
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+    }
+}
+
+fn run_capture_and_solve(
+    shared: &Arc<Mutex<SharedRuntime>>,
+    busy: &Arc<AtomicBool>,
+    tx: &Sender<UiMessage>,
+    repaint_ctx: &egui::Context,
+) {
+    if busy
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    let result = (|| -> Result<(), String> {
+        let (profile, prev_colors) = {
+            let guard = shared
+                .lock()
+                .map_err(|_| "狀態鎖定失敗".to_string())?;
+            let Some(p) = guard.profile.clone() else {
+                return Ok(());
+            };
+            let prev = guard.last_colors.unwrap_or(p.colors);
+            (p, prev)
+        };
+
+        let _ = tx.send(UiMessage::Status(
+            "擷取多幀並進行抗模糊辨識中...".to_string(),
+        ));
+        repaint_ctx.request_repaint();
+
+        let capturer = ScreenCapturer::new();
+        let (board_img, tray_img) = capturer.capture_game_pair(&profile, 3)?;
+
+        let active_colors = adaptive_calibrate_colors(&board_img, &tray_img, Some(&prev_colors));
+        if let Ok(mut guard) = shared.lock() {
+            guard.last_colors = Some(active_colors);
+        }
+
+        let detection = BoardDetector::default().detect(&board_img, &active_colors);
+        let board_cell_px = board_img.width as f32 / 8.0;
+        let tray_shapes = BlockDetector::default().detect_tray(
+            &tray_img,
+            &active_colors,
+            Some(board_cell_px),
+        );
+        let plan = BlockBlastSolver::default().solve(detection.to_bitboard(), &tray_shapes);
+
+        let _ = tx.send(UiMessage::SolveResult {
+            detection,
+            tray_shapes,
+            plan,
+        });
+        repaint_ctx.request_repaint();
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        let _ = tx.send(UiMessage::Status(format!("辨識失敗：{err}")));
+        repaint_ctx.request_repaint();
+    }
+
+    busy.store(false, Ordering::Release);
+}
+
+fn spawn_auto_monitor(
+    shared: Arc<Mutex<SharedRuntime>>,
+    busy: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    tx: Sender<UiMessage>,
+    repaint_ctx: egui::Context,
+) {
+    thread::spawn(move || {
+        let capturer = ScreenCapturer::new();
+        let mut stability = FrameStabilityDetector::default();
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            let (auto_enabled, profile, detect_hz, should_reset) = {
+                let Ok(mut guard) = shared.lock() else {
+                    thread::sleep(Duration::from_millis(150));
+                    continue;
+                };
+                let reset = guard.reset_stability;
+                guard.reset_stability = false;
+                (guard.auto_enabled, guard.profile.clone(), guard.detect_hz, reset)
+            };
+
+            if should_reset {
+                stability.reset();
+            }
+
+            if !auto_enabled {
+                thread::sleep(Duration::from_millis(120));
+                continue;
+            }
+            let Some(profile) = profile else {
+                thread::sleep(Duration::from_millis(150));
+                continue;
+            };
+
+            let interval_sec = 1.0f64 / (detect_hz as f64).max(0.5);
+            stability.stable_seconds = (interval_sec * 1.8).clamp(0.15, 0.40);
+
+            let (board_reg, tray_reg) = capturer.resolve_regions(&profile);
+            let left = board_reg.left.min(tray_reg.left);
+            let top = board_reg.top.min(tray_reg.top);
+            let right = (board_reg.left + board_reg.width).max(tray_reg.left + tray_reg.width);
+            let bottom = (board_reg.top + board_reg.height).max(tray_reg.top + tray_reg.height);
+            let probe_reg = Region::new(left, top, right - left, bottom - top);
+
+            if let Ok(probe) = capturer.capture_region(probe_reg) {
+                let (should_trigger, msg) = stability.update(&probe, None);
+                if should_trigger {
+                    run_capture_and_solve(&shared, &busy, &tx, &repaint_ctx);
+                } else {
+                    let _ = tx.send(UiMessage::Status(format!("自動追蹤：{msg}")));
+                    repaint_ctx.request_repaint();
+                }
+            }
+
+            // 以小步休眠讓停止或頻率調整即時生效
+            let target_ms = (interval_sec * 1000.0).round() as u64;
+            let mut slept = 0u64;
+            while slept < target_ms && !stop_flag.load(Ordering::Relaxed) {
+                let step = (target_ms - slept).min(50);
+                thread::sleep(Duration::from_millis(step));
+                slept += step;
+            }
+        }
+    });
+}

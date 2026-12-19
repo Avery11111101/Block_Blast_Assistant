@@ -1,0 +1,228 @@
+//! 核心資料模型定義。
+
+use serde::{Deserialize, Serialize};
+
+/// 螢幕上的矩形區域（像素座標）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Region {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Region {
+    pub fn new(left: i32, top: i32, width: i32, height: i32) -> Self {
+        Self {
+            left,
+            top,
+            width: width.max(1),
+            height: height.max(1),
+        }
+    }
+
+    pub fn offset(self, dx: i32, dy: i32) -> Self {
+        Self {
+            left: self.left + dx,
+            top: self.top + dy,
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
+fn default_empty_board_lab() -> [f32; 3] {
+    [20.0, 134.0, 108.0]
+}
+
+fn default_tray_bg_lab() -> [f32; 3] {
+    [38.0, 135.0, 100.0]
+}
+
+fn default_board_delta_threshold() -> f32 {
+    22.0
+}
+
+fn default_tray_delta_threshold() -> f32 {
+    24.0
+}
+
+fn default_tray_cell_scale() -> f32 {
+    0.48
+}
+
+fn default_detect_hz() -> f32 {
+    5.0
+}
+
+/// CIE LAB 色彩校準參數（抵抗低畫質與偏色，數值採 OpenCV 8-bit 縮放慣例）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ColorCalibration {
+    #[serde(default = "default_empty_board_lab")]
+    pub empty_board_lab: [f32; 3],
+    #[serde(default = "default_tray_bg_lab")]
+    pub tray_bg_lab: [f32; 3],
+    #[serde(default = "default_board_delta_threshold")]
+    pub board_delta_threshold: f32,
+    #[serde(default = "default_tray_delta_threshold")]
+    pub tray_delta_threshold: f32,
+    /// 下方預覽方塊單格相對於棋盤單格的縮放比例。
+    #[serde(default = "default_tray_cell_scale")]
+    pub tray_cell_scale: f32,
+}
+
+impl Default for ColorCalibration {
+    fn default() -> Self {
+        Self {
+            empty_board_lab: default_empty_board_lab(),
+            tray_bg_lab: default_tray_bg_lab(),
+            board_delta_threshold: default_board_delta_threshold(),
+            tray_delta_threshold: default_tray_delta_threshold(),
+            tray_cell_scale: default_tray_cell_scale(),
+        }
+    }
+}
+
+/// 單一遊戲畫面來源的完整校準設定。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationProfile {
+    #[serde(default)]
+    pub window_title: Option<String>,
+    #[serde(default)]
+    pub relative_to_window: bool,
+    #[serde(default = "default_detect_hz")]
+    pub detect_hz: f32,
+    pub board_region: Region,
+    pub tray_region: Region,
+    #[serde(default)]
+    pub colors: ColorCalibration,
+}
+
+/// 單一待放置方塊的正規化形狀。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockShape {
+    pub name: String,
+    /// 已正規化至左上角 (0, 0) 且升冪排序去重的 (row, col) 座標。
+    pub cells: Vec<(i32, i32)>,
+    pub confidence: f32,
+    pub slot_index: i32,
+}
+
+impl BlockShape {
+    pub fn new(name: impl Into<String>, cells: Vec<(i32, i32)>) -> Self {
+        Self {
+            name: name.into(),
+            cells,
+            confidence: 1.0,
+            slot_index: -1,
+        }
+    }
+
+    pub fn height(&self) -> usize {
+        self.cells
+            .iter()
+            .map(|(r, _)| (*r + 1) as usize)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn width(&self) -> usize {
+        self.cells
+            .iter()
+            .map(|(_, c)| (*c + 1) as usize)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn size(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn with_slot(&self, slot_index: i32, confidence: Option<f32>) -> Self {
+        Self {
+            name: self.name.clone(),
+            cells: self.cells.clone(),
+            confidence: confidence.unwrap_or(self.confidence),
+            slot_index,
+        }
+    }
+}
+
+/// 8×8 棋盤辨識結果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoardDetection {
+    pub grid: [[bool; 8]; 8],
+    pub confidences: [[f32; 8]; 8],
+}
+
+impl BoardDetection {
+    pub fn empty() -> Self {
+        Self {
+            grid: [[false; 8]; 8],
+            confidences: [[1.0; 8]; 8],
+        }
+    }
+
+    pub fn to_bitboard(&self) -> u64 {
+        let mut bits = 0u64;
+        for r in 0..8 {
+            for c in 0..8 {
+                if self.grid[r][c] {
+                    bits |= 1u64 << (r * 8 + c);
+                }
+            }
+        }
+        bits
+    }
+
+    pub fn from_bitboard(bits: u64) -> Self {
+        let mut grid = [[false; 8]; 8];
+        for (r, row) in grid.iter_mut().enumerate() {
+            for (c, cell) in row.iter_mut().enumerate() {
+                *cell = ((bits >> (r * 8 + c)) & 1) != 0;
+            }
+        }
+        Self {
+            grid,
+            confidences: [[1.0; 8]; 8],
+        }
+    }
+}
+
+/// 單一步驟的放置指引與消除預覽。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacementStep {
+    pub slot_index: i32,
+    pub shape: BlockShape,
+    pub row: usize,
+    pub col: usize,
+    pub cleared_rows: Vec<usize>,
+    pub cleared_cols: Vec<usize>,
+    pub board_before: u64,
+    pub board_after: u64,
+}
+
+impl PlacementStep {
+    pub fn lines_cleared(&self) -> usize {
+        self.cleared_rows.len() + self.cleared_cols.len()
+    }
+
+    pub fn placed_cells(&self) -> Vec<(usize, usize)> {
+        self.shape
+            .cells
+            .iter()
+            .map(|&(dr, dc)| (self.row + dr as usize, self.col + dc as usize))
+            .collect()
+    }
+}
+
+/// 完整一輪（最多 3 塊）的最佳放置方案。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolutionPlan {
+    pub steps: Vec<PlacementStep>,
+    pub score: f64,
+    pub total_lines_cleared: usize,
+    pub combo_steps: usize,
+    pub is_all_clear: bool,
+    pub elapsed_ms: f64,
+}

@@ -1,7 +1,15 @@
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-profiles/*.json
+# Rust 建置產物
+/target/
+
+# AI 專用上下文記憶庫（依規範禁止推送至遠端）
 README.AI.md
-.pytest_cache/
+
+# 使用者本機校準設定檔
+profiles/*.json
+
+# 編輯器與系統雜項
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
