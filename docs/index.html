@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Block Blast Assistant | 8×8 方塊消除圖片辨識與高分求解</title>
+  <link rel="stylesheet" href="./css/styles.css">
+</head>
+<body>
+  <a href="#main-title" class="skip-link visually-hidden">跳至主要內容</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand-block">
+        <span class="brand-tag">8×8 BITBOARD SOLVER</span>
+        <h1 id="main-title" tabindex="-1">Block Blast 圖片辨識與高分求解</h1>
+      </div>
+      <p class="header-note">純前端 CIE LAB 抗模糊辨識 ＋ 64-bit Bitboard 連消最佳路徑</p>
+    </div>
+  </header>
+
+  <main class="workspace-grid">
+    <!-- 左欄：圖片上傳與框選校準 -->
+    <section class="pane pane-source" aria-labelledby="source-heading">
+      <div class="pane-header">
+        <h2 id="source-heading">1. 截圖上傳與區域框選</h2>
+        <div class="toolbar-row">
+          <label for="image-file-input" class="btn btn-primary">選擇圖片</label>
+          <input
+            id="image-file-input"
+            type="file"
+            accept="image/*"
+            class="visually-hidden"
+          >
+          <button type="button" id="paste-hint-btn" class="btn">貼上截圖 (Ctrl+V)</button>
+          <button type="button" id="auto-detect-btn" class="btn btn-accent" disabled>
+            重新辨識與計算
+          </button>
+        </div>
+      </div>
+
+      <div class="calibration-bar" role="group" aria-label="框選工具">
+        <button
+          type="button"
+          id="mode-board-btn"
+          class="btn toggle-btn"
+          aria-pressed="false"
+        >
+          框選 8×8 棋盤
+        </button>
+        <button
+          type="button"
+          id="mode-tray-btn"
+          class="btn toggle-btn"
+          aria-pressed="false"
+        >
+          框選下方三槽位
+        </button>
+        <button type="button" id="reset-regions-btn" class="btn">重設預設比例</button>
+      </div>
+
+      <div
+        id="drop-zone"
+        class="canvas-stage"
+        tabindex="0"
+        aria-label="遊戲截圖畫布與拖放上傳區，可拖曳圖片至此或直接貼上截圖"
+      >
+        <canvas id="source-canvas" class="source-canvas"></canvas>
+        <div id="empty-stage-hint" class="empty-stage-hint">
+          <p class="hint-title">拖放遊戲截圖至此、點擊「選擇圖片」，或直接 Ctrl+V 貼上</p>
+          <p class="hint-sub">支援手機截圖與模擬器畫面；上傳後可直接拖曳框選「棋盤」與「下方三塊區域」。</p>
+        </div>
+      </div>
+
+      <div class="meta-strip">
+        <span id="calibration-status" class="mono-text">尚未載入圖片</span>
+        <span id="region-coords" class="mono-text">棋盤: -- | 槽位: --</span>
+      </div>
+    </section>
+
+    <!-- 右欄：辨識結果、手動修正與求解指引 -->
+    <section class="pane pane-solver" aria-labelledby="solver-heading">
+      <div class="pane-header">
+        <h2 id="solver-heading">2. 棋盤狀態與最佳放置指引</h2>
+        <div class="toolbar-row" role="group" aria-label="預覽模式切換">
+          <button
+            type="button"
+            id="view-overview-btn"
+            class="btn toggle-btn"
+            aria-pressed="true"
+          >
+            總覽 1→2→3
+          </button>
+          <button
+            type="button"
+            id="view-step-0-btn"
+            class="btn toggle-btn"
+            aria-pressed="false"
+          >
+            步驟 1
+          </button>
+          <button
+            type="button"
+            id="view-step-1-btn"
+            class="btn toggle-btn"
+            aria-pressed="false"
+          >
+            步驟 2
+          </button>
+          <button
+            type="button"
+            id="view-step-2-btn"
+            class="btn toggle-btn"
+            aria-pressed="false"
+          >
+            步驟 3
+          </button>
+        </div>
+      </div>
+
+      <div class="status-strip" aria-live="polite" id="live-status">
+        請先上傳 Block Blast 遊戲截圖，或直接點擊下方棋盤格手動排盤測試。
+      </div>
+
+      <div class="board-and-metrics">
+        <div class="board-wrapper">
+          <div
+            id="board-grid"
+            class="board-grid"
+            role="grid"
+            aria-label="8×8 棋盤，點擊格子可手動切換佔用狀態"
+          ></div>
+          <div class="board-legend">
+            <span class="legend-item"><span class="swatch swatch-occupied" aria-hidden="true"></span>既有方塊</span>
+            <span class="legend-item"><span class="swatch swatch-step-1" aria-hidden="true">1</span>第 1 步</span>
+            <span class="legend-item"><span class="swatch swatch-step-2" aria-hidden="true">2</span>第 2 步</span>
+            <span class="legend-item"><span class="swatch swatch-step-3" aria-hidden="true">3</span>第 3 步</span>
+            <span class="legend-item"><span class="swatch swatch-clear" aria-hidden="true">×</span>將消除行列</span>
+          </div>
+        </div>
+
+        <aside class="metrics-panel" aria-label="求解摘要與操作">
+          <dl class="metrics-list">
+            <div class="metric-row">
+              <dt>評分 / Combo</dt>
+              <dd id="metric-score" class="mono-text">--</dd>
+            </div>
+            <div class="metric-row">
+              <dt>預計消除行數</dt>
+              <dd id="metric-lines" class="mono-text">--</dd>
+            </div>
+            <div class="metric-row">
+              <dt>計算耗時</dt>
+              <dd id="metric-time" class="mono-text">--</dd>
+            </div>
+            <div class="metric-row">
+              <dt>放置順序</dt>
+              <dd id="metric-order" class="mono-text">--</dd>
+            </div>
+          </dl>
+
+          <div class="board-actions">
+            <button type="button" id="solve-now-btn" class="btn btn-primary">重新求解</button>
+            <button type="button" id="clear-board-btn" class="btn">清空棋盤</button>
+          </div>
+        </aside>
+      </div>
+
+      <section class="tray-section" aria-labelledby="tray-heading">
+        <div class="tray-header">
+          <h3 id="tray-heading">3. 下方三槽位方塊（點擊可手動修正）</h3>
+          <button type="button" id="clear-tray-btn" class="btn">清空三槽位</button>
+        </div>
+        <div id="tray-slots" class="tray-slots"></div>
+      </section>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>所有影像辨識與 Bitboard 運算皆於瀏覽器本機執行，不會上傳任何圖片至伺服器。</p>
+  </footer>
+
+  <!-- 原生 Modal Dialog：5×5 方塊手動編輯器 -->
+  <dialog id="piece-editor-dialog" closedby="any" aria-labelledby="piece-editor-title">
+    <div class="dialog-header">
+      <h1 id="piece-editor-title">編輯槽位方塊</h1>
+      <button type="button" id="dialog-close-top" class="btn" aria-label="關閉編輯器">關閉</button>
+    </div>
+
+    <div class="dialog-body">
+      <div class="editor-layout">
+        <div class="editor-grid-pane">
+          <p class="editor-hint">點擊 5×5 格子繪製方塊，或從右側快速選擇標準形狀：</p>
+          <div id="editor-5x5-grid" class="editor-5x5-grid" role="group" aria-label="5×5 方塊編輯格"></div>
+          <div class="editor-grid-actions">
+            <button type="button" id="editor-clear-btn" class="btn">設為空槽位</button>
+            <button type="button" id="editor-rotate-btn" class="btn">順時針旋轉 90°</button>
+          </div>
+        </div>
+
+        <div class="editor-quick-pane">
+          <p class="editor-hint">標準形狀快選：</p>
+          <div id="quick-pick-list" class="quick-pick-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <form method="dialog" class="dialog-footer">
+      <button type="submit" value="cancel" class="btn">取消</button>
+      <button type="submit" value="apply" class="btn btn-primary" autofocus>套用並重算</button>
+    </form>
+  </dialog>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

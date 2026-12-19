@@ -44,6 +44,14 @@ cargo build --release
 cargo run --release
 ```
 
+### 方式三：線上網頁版（GitHub Pages，免安裝）
+
+若不需即時螢幕擷取、僅需透過截圖辨識計算最佳步數，可直接使用純前端網頁版（所有影像辨識與求解運算皆在瀏覽器本機完成，不上傳圖片）：
+
+- 支援拖放截圖、檔案選擇與 `Ctrl+V` 剪貼簿直接貼上截圖。
+- 支援在圖片上拖曳框選「8×8 棋盤」與「下方三個待放方塊區」，並保留點擊棋盤／5×5 編輯器手動修正功能。
+- GitHub 倉庫啟用 GitHub Pages（來源選擇 `GitHub Actions` 或 `main` 分支的 `/docs` 目錄）即可上線。
+
 ## 🚀 快速上手
 
 1. 開啟手機鏡像視窗（如 `scrcpy` 或模擬器）並執行 `block-blast-assistant.exe`。
