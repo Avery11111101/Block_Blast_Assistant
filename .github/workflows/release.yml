@@ -1,0 +1,146 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - '*'
+  pull_request_target:
+    types:
+      - opened
+      - synchronize
+      - reopened
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Windows Binary & Release
+    runs-on: windows-latest
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      github.event.pull_request.head.repo.owner.login == 'avery11111101-agent' ||
+      github.event.pull_request.head.repo.owner.login == github.repository_owner
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
+
+      - name: Determine release metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "release_name=${TAG}" >> "$GITHUB_OUTPUT"
+            if [[ "${TAG}" == *-* ]]; then
+              echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            EXISTING_TAGS=$(git tag --points-at HEAD)
+            if [[ -n "$EXISTING_TAGS" ]]; then
+              echo "HEAD 已有 Tag（${EXISTING_TAGS}），跳過自動預發佈以避免重複。"
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+            else
+              SHORT_SHA=$(git rev-parse --short=7 HEAD)
+              TIMESTAMP=$(TZ=Asia/Taipei git show -s --format=%cd --date=format-local:'%Y%m%d-%H%M%S' HEAD)
+              AUTO_TAG="${TIMESTAMP}-${SHORT_SHA}"
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
+              echo "tag_name=${AUTO_TAG}" >> "$GITHUB_OUTPUT"
+              echo "release_name=${AUTO_TAG}" >> "$GITHUB_OUTPUT"
+              echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Setup Rust toolchain
+        if: steps.meta.outputs.should_release == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run tests
+        if: steps.meta.outputs.should_release == 'true'
+        run: cargo test --locked
+
+      - name: Build release binary
+        if: steps.meta.outputs.should_release == 'true'
+        run: cargo build --release --locked
+
+      - name: Collect release artifacts
+        if: steps.meta.outputs.should_release == 'true'
+        run: |
+          mkdir -p dist
+          cp target/release/block-blast-assistant.exe dist/block-blast-assistant.exe
+          ls -la dist/
+          test -f dist/block-blast-assistant.exe
+
+      - name: Upload build artifact
+        if: steps.meta.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: block-blast-assistant-windows-x64
+          path: dist/*.exe
+
+      - name: Generate release notes
+        if: steps.meta.outputs.should_release == 'true'
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+          if [[ -n "$PREV_TAG" ]]; then
+            RANGE="${PREV_TAG}..HEAD"
+          else
+            RANGE="-n 20 HEAD"
+          fi
+          {
+            echo "## 包含的 Commit 與變更明細"
+            if [[ -n "$PREV_TAG" ]]; then
+              echo "> 變更範圍：\`${PREV_TAG}..${{ steps.meta.outputs.tag_name }}\`"
+              echo ""
+            fi
+            for SHA in $(git rev-list $RANGE); do
+              SHORT_SHA=$(git log -1 --format='%h' "$SHA")
+              SUBJECT=$(git log -1 --format='%s' "$SHA")
+              BODY=$(git log -1 --format='%b' "$SHA" | sed '/^[[:space:]]*$/d')
+              FILES=$(git diff-tree --no-commit-id --name-status -r "$SHA")
+              echo "### \`${SHORT_SHA}\` ${SUBJECT}"
+              if [[ -n "$BODY" ]]; then
+                echo "$BODY" | sed 's/^[[:space:]]*[-*][[:space:]]*//; s/^/- /'
+              fi
+              if [[ -n "$FILES" ]]; then
+                echo "$FILES" | awk -F'\t' '{
+                  status=$1
+                  if (status ~ /^A/) label="新增"
+                  else if (status ~ /^M/) label="修改"
+                  else if (status ~ /^D/) label="刪除"
+                  else if (status ~ /^R/) label="重新命名"
+                  else label=status
+                  if (NF >= 3) printf "  - [%s] `%s` → `%s`\n", label, $2, $3
+                  else printf "  - [%s] `%s`\n", label, $2
+                }'
+              fi
+              echo ""
+            done
+          } > release_notes.md
+          cat release_notes.md
+
+      - name: Create GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: ${{ steps.meta.outputs.release_name }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          body_path: release_notes.md
+          generate_release_notes: true
+          files: dist/*.exe
