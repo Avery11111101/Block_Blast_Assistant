@@ -40,6 +40,8 @@ sips -z 512 512   "$ICON_PNG" --out "${ICONSET_DIR}/icon_256x256@2x.png" >/dev/n
 sips -z 512 512   "$ICON_PNG" --out "${ICONSET_DIR}/icon_512x512.png" >/dev/null
 cp "$ICON_PNG" "${ICONSET_DIR}/icon_512x512@2x.png"
 iconutil -c icns "$ICONSET_DIR" -o "${RESOURCES_DIR}/AppIcon.icns"
+test -s "${RESOURCES_DIR}/AppIcon.icns"
+touch "$APP_DIR"
 
 # 4. 進行 Ad-hoc 簽章（避免未簽章 Universal Binary 在部分 macOS 環境被直接拒載）
 codesign --force --deep --sign - "$APP_DIR" || true

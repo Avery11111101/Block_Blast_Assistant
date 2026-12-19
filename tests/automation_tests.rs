@@ -1,5 +1,9 @@
-use block_blast_assistant::automation::mouse_drag::compute_drag_points;
-use block_blast_assistant::models::{BlockShape, PlacementStep, Region};
+use block_blast_assistant::automation::drag_debug::{
+    analyze_board_delta, suggest_calibrated_config, AutoDragConfigSnapshot, DragOutcomeTag,
+    DragSessionDebugRecord, DragStepDebugRecord,
+};
+use block_blast_assistant::automation::mouse_drag::{compute_drag_points, AutoDragConfig};
+use block_blast_assistant::models::{BlockShape, BoardDetection, PlacementStep, Region};
 
 #[test]
 fn test_compute_drag_points_with_scale_and_offset() {
@@ -34,4 +38,69 @@ fn test_compute_drag_points_with_scale_and_offset() {
     // 加上方塊浮在游標上方 1.5 格（60px）-> 游標應停在 320 + 60 = 380
     assert!((tx - 260.0).abs() < 1e-6);
     assert!((ty - 380.0).abs() < 1e-6);
+}
+
+#[test]
+fn test_analyze_board_delta_and_suggest_config() {
+    let pre = BoardDetection::empty();
+    let mut post = BoardDetection::empty();
+    // 預期放在 row=2, col=3，實際落在 row=3, col=3（偏下 1 格）
+    post.grid[3][3] = true;
+    post.grid[3][4] = true;
+    post.grid[4][3] = true;
+    post.grid[4][4] = true;
+
+    let shape = BlockShape::new("2x2", vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+    let (added, dr, dc) = analyze_board_delta(&pre, &post, 2, 3, &shape);
+    assert_eq!(added.len(), 4);
+    assert!((dr.unwrap() - 1.0).abs() < 1e-5);
+    assert!(dc.unwrap().abs() < 1e-5);
+
+    let cfg = AutoDragConfig::default();
+    let session = DragSessionDebugRecord {
+        session_id: 1,
+        os: "macos".to_string(),
+        arch: "aarch64".to_string(),
+        window_title: None,
+        relative_to_window: false,
+        board_region: Region::new(0, 0, 320, 320),
+        tray_region: Region::new(0, 360, 320, 100),
+        config: AutoDragConfigSnapshot::from_config(cfg, true),
+        completed_steps: 1,
+        total_planned_steps: 1,
+        error: None,
+        user_tag: DragOutcomeTag::OffsetTooLow,
+        user_note: String::new(),
+        steps: vec![DragStepDebugRecord {
+            step_index: 0,
+            slot_index: 0,
+            shape_name: "2x2".to_string(),
+            target_row: 2,
+            target_col: 3,
+            start_x: 50.0,
+            start_y: 410.0,
+            target_x: 160.0,
+            target_y: 160.0,
+            pre_focus_clicked: true,
+            move_ms: 35,
+            down_hold_ms: 160,
+            drag_ms: 260,
+            settle_ms: 90,
+            drag_steps: 24,
+            aborted: false,
+            pre_tray_slot_energy: Some(0.3),
+            post_tray_slot_energy: Some(0.02),
+            tray_emptied: Some(true),
+            pre_board_occupied: Some(0),
+            post_board_occupied: Some(4),
+            added_board_cells: added,
+            estimated_delta_row: dr,
+            estimated_delta_col: dc,
+        }],
+    };
+
+    let suggested = suggest_calibrated_config(&[session], cfg);
+    assert!(suggested.is_some());
+    let (next_cfg, _) = suggested.unwrap();
+    assert!(next_cfg.offset_cells_y > cfg.offset_cells_y);
 }

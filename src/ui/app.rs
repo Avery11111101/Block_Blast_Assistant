@@ -8,7 +8,18 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Rounding, Stroke, Vec2};
 
-use crate::automation::mouse_drag::{execute_plan_drag, AutoDragConfig};
+#[cfg(target_os = "macos")]
+use crate::automation::drag_debug::{export_human_readable_report, update_session_tag};
+use crate::automation::drag_debug::{
+    append_drag_session, load_recent_drag_sessions, DragSessionDebugRecord,
+};
+use crate::automation::mouse_drag::{execute_plan_drag_with_debug, AutoDragConfig};
+#[cfg(target_os = "macos")]
+use crate::capture::mac_permissions::{
+    open_accessibility_settings, open_screen_recording_settings, request_accessibility_permission,
+    request_screen_recording_permission,
+};
+use crate::capture::mac_permissions::{check_mac_permissions, MacPermissionStatus};
 use crate::capture::screen_capture::ScreenCapturer;
 use crate::capture::stability::FrameStabilityDetector;
 use crate::capture::window_tracker::{find_window_by_title, list_visible_windows};
@@ -18,8 +29,12 @@ use crate::models::{
 };
 use crate::solver::search::BlockBlastSolver;
 use crate::ui::board_canvas::draw_board_canvas;
+#[cfg(target_os = "macos")]
+use crate::ui::drag_debug_panel::{draw_drag_debug_panel, DragDebugAction};
 use crate::ui::fonts::configure_chinese_fonts;
 use crate::ui::hotkey_listener::{start_hotkey_listener, HotkeyEvent};
+#[cfg(target_os = "macos")]
+use crate::ui::mac_permission_gate::{draw_mac_permission_gate, MacPermissionAction};
 #[cfg(windows)]
 use crate::ui::region_selector::select_screen_region;
 use crate::ui::tray_panel::{draw_shape_editor_window, draw_tray_panel, ShapeEditorState};
@@ -60,6 +75,7 @@ enum UiMessage {
         completed: usize,
         total: usize,
         error: Option<String>,
+        debug_record: Option<DragSessionDebugRecord>,
     },
 }
 
@@ -70,6 +86,9 @@ struct MacOverlayCalibration {
     drag_current: Option<egui::Pos2>,
     board_region: Option<Region>,
     restore_auto: bool,
+    screen_bounds: Option<Region>,
+    bg_texture: Option<egui::TextureHandle>,
+    capture_error: Option<String>,
 }
 
 /// 8×8 方塊消除獨立輔助視窗應用程式。
@@ -91,12 +110,30 @@ pub struct AssistantApp {
     drag_hold_ms: u64,
     drag_duration_ms: u64,
     drag_offset_cells_y: f32,
+    drag_debug_enabled: bool,
+    drag_pre_focus_click: bool,
+    drag_sessions: Vec<DragSessionDebugRecord>,
+    #[allow(dead_code)]
+    last_export_path: Option<String>,
     selected_window: String,
     window_titles: Vec<String>,
     status_text: String,
     calibrating: bool,
     #[cfg(target_os = "macos")]
+    pending_mac_overlay: Option<(Instant, bool)>,
+    #[cfg(target_os = "macos")]
     mac_overlay: Option<MacOverlayCalibration>,
+    mac_permissions: MacPermissionStatus,
+    #[allow(dead_code)]
+    services_started: bool,
+    #[cfg(target_os = "macos")]
+    mac_last_perm_check: Instant,
+    #[cfg(target_os = "macos")]
+    mac_initial_prompt_done: bool,
+    #[cfg(target_os = "macos")]
+    mac_perm_note: Option<String>,
+    #[cfg(target_os = "macos")]
+    mac_topmost_synced: bool,
     editor: Option<ShapeEditorState>,
     pending_profile_save_at: Option<Instant>,
 
@@ -108,6 +145,8 @@ pub struct AssistantApp {
     stop_flag: Arc<AtomicBool>,
     ui_tx: Sender<UiMessage>,
     ui_rx: Receiver<UiMessage>,
+    #[allow(dead_code)]
+    hotkey_tx: Sender<HotkeyEvent>,
     hotkey_rx: Receiver<HotkeyEvent>,
 }
 
@@ -146,7 +185,12 @@ impl AssistantApp {
             .and_then(|p| p.window_title.clone())
             .unwrap_or_else(|| FULLSCREEN_LABEL.to_string());
 
-        let status_text = if profile.is_some() {
+        let mac_permissions = check_mac_permissions();
+        let permissions_ready = mac_permissions.all_granted();
+
+        let status_text = if !permissions_ready {
+            "請先完成 macOS 權限授權，授權後將自動啟用功能".to_string()
+        } else if profile.is_some() {
             "已載入校準設定，按 F8 手動辨識或開啟自動追蹤".to_string()
         } else {
             "請先點擊「框選校準」指定遊戲棋盤與下方三塊區域".to_string()
@@ -169,14 +213,16 @@ impl AssistantApp {
         let (ui_tx, ui_rx) = mpsc::channel();
         let (hotkey_tx, hotkey_rx) = mpsc::channel();
 
-        start_hotkey_listener(hotkey_tx, Arc::clone(&stop_flag), cc.egui_ctx.clone());
-        spawn_auto_monitor(
-            Arc::clone(&shared),
-            Arc::clone(&busy),
-            Arc::clone(&stop_flag),
-            ui_tx.clone(),
-            cc.egui_ctx.clone(),
-        );
+        if permissions_ready {
+            start_hotkey_listener(hotkey_tx.clone(), Arc::clone(&stop_flag), cc.egui_ctx.clone());
+            spawn_auto_monitor(
+                Arc::clone(&shared),
+                Arc::clone(&busy),
+                Arc::clone(&stop_flag),
+                ui_tx.clone(),
+                cc.egui_ctx.clone(),
+            );
+        }
 
         let mut app = Self {
             solver: BlockBlastSolver::default(),
@@ -194,12 +240,28 @@ impl AssistantApp {
             drag_hold_ms,
             drag_duration_ms,
             drag_offset_cells_y,
+            drag_debug_enabled: true,
+            drag_pre_focus_click: true,
+            drag_sessions: load_recent_drag_sessions(12, None),
+            last_export_path: None,
             selected_window,
             window_titles: Vec::new(),
             status_text,
             calibrating: false,
             #[cfg(target_os = "macos")]
+            pending_mac_overlay: None,
+            #[cfg(target_os = "macos")]
             mac_overlay: None,
+            mac_permissions,
+            services_started: permissions_ready,
+            #[cfg(target_os = "macos")]
+            mac_last_perm_check: Instant::now(),
+            #[cfg(target_os = "macos")]
+            mac_initial_prompt_done: false,
+            #[cfg(target_os = "macos")]
+            mac_perm_note: None,
+            #[cfg(target_os = "macos")]
+            mac_topmost_synced: false,
             editor: None,
             pending_profile_save_at: None,
             shared,
@@ -209,10 +271,39 @@ impl AssistantApp {
             stop_flag,
             ui_tx,
             ui_rx,
+            hotkey_tx,
             hotkey_rx,
         };
-        app.refresh_window_list();
+        if permissions_ready {
+            app.refresh_window_list();
+        }
         app
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_services_started(&mut self, ctx: &egui::Context) {
+        if self.services_started {
+            return;
+        }
+        start_hotkey_listener(
+            self.hotkey_tx.clone(),
+            Arc::clone(&self.stop_flag),
+            ctx.clone(),
+        );
+        spawn_auto_monitor(
+            Arc::clone(&self.shared),
+            Arc::clone(&self.busy),
+            Arc::clone(&self.stop_flag),
+            self.ui_tx.clone(),
+            ctx.clone(),
+        );
+        self.refresh_window_list();
+        self.services_started = true;
+        self.status_text = if self.profile.is_some() {
+            "已取得系統權限並載入校準設定，按 F8 手動辨識或開啟自動追蹤".to_string()
+        } else {
+            "已取得系統權限！請點擊「框選校準」指定遊戲棋盤與下方三塊區域".to_string()
+        };
     }
 
     fn refresh_window_list(&mut self) {
@@ -281,14 +372,9 @@ impl AssistantApp {
 
         #[cfg(target_os = "macos")]
         {
-            self.mac_overlay = Some(MacOverlayCalibration {
-                step: 0,
-                drag_start: None,
-                drag_current: None,
-                board_region: None,
-                restore_auto: was_auto,
-            });
-            ctx.request_repaint();
+            self.pending_mac_overlay =
+                Some((Instant::now() + Duration::from_millis(260), was_auto));
+            ctx.request_repaint_after(Duration::from_millis(270));
             return;
         }
 
@@ -340,7 +426,7 @@ impl AssistantApp {
         }
     }
 
-    fn trigger_auto_drag(&mut self, ctx: &egui::Context) {
+    fn trigger_auto_drag(&mut self, ctx: &egui::Context, single_step_only: bool) {
         let Some(ref profile) = self.profile else {
             self.status_text = "尚未校準：請先框選棋盤與下方三塊區域".to_string();
             return;
@@ -363,38 +449,55 @@ impl AssistantApp {
         self.auto_play_abort.store(false, Ordering::Relaxed);
         let profile = profile.clone();
         let plan = plan.clone();
-        let config = AutoDragConfig {
+        let mut config = AutoDragConfig {
             hold_ms: self.drag_hold_ms,
             duration_ms: self.drag_duration_ms,
             offset_cells_y: self.drag_offset_cells_y,
-            step_pause_ms: 340,
+            ..AutoDragConfig::default()
         };
+        config.pre_focus_click = self.drag_pre_focus_click;
+        let debug_enabled = self.drag_debug_enabled;
         let running = Arc::clone(&self.auto_play_running);
         let abort = Arc::clone(&self.auto_play_abort);
         let tx = self.ui_tx.clone();
         let repaint_ctx = ctx.clone();
 
+        let planned_n = if single_step_only {
+            1
+        } else {
+            plan.steps.len()
+        };
         self.status_text = format!(
             "🤖 自動拖曳中（共 {} 步，按 Esc 可立即停止）...",
-            plan.steps.len()
+            planned_n
         );
 
         thread::spawn(move || {
             let capturer = ScreenCapturer::new();
             let (board_reg, tray_reg) = capturer.resolve_regions(&profile);
-            let total = plan.steps.len();
-            let res = execute_plan_drag(board_reg, tray_reg, &plan, config, &abort);
+            let res = execute_plan_drag_with_debug(
+                &profile,
+                board_reg,
+                tray_reg,
+                &plan,
+                config,
+                single_step_only,
+                debug_enabled,
+                &abort,
+            );
             running.store(false, Ordering::Release);
             let msg = match res {
-                Ok(completed) => UiMessage::AutoDragDone {
-                    completed,
-                    total,
-                    error: None,
+                Ok(record) => UiMessage::AutoDragDone {
+                    completed: record.completed_steps,
+                    total: record.total_planned_steps,
+                    error: record.error.clone(),
+                    debug_record: if debug_enabled { Some(record) } else { None },
                 },
                 Err(err) => UiMessage::AutoDragDone {
                     completed: 0,
-                    total,
+                    total: planned_n,
                     error: Some(err),
+                    debug_record: None,
                 },
             };
             let _ = tx.send(msg);
@@ -465,15 +568,21 @@ impl AssistantApp {
                         && has_plan
                         && !self.auto_play_running.load(Ordering::Acquire)
                     {
-                        self.trigger_auto_drag(ctx);
+                        self.trigger_auto_drag(ctx, false);
                     }
                 }
                 UiMessage::AutoDragDone {
                     completed,
                     total,
                     error,
+                    debug_record,
                 } => {
                     self.sync_shared(true);
+                    if let Some(rec) = debug_record {
+                        let _ = append_drag_session(&rec, None);
+                        self.drag_sessions.insert(0, rec);
+                        self.drag_sessions.truncate(12);
+                    }
                     if let Some(err) = error {
                         self.auto_play_enabled = false;
                         self.status_text = format!("自動拖曳失敗：{err}");
@@ -511,6 +620,50 @@ impl AssistantApp {
             }
         }
 
+        // macOS 延遲擷取主螢幕截圖後開啟全螢幕框選底圖
+        #[cfg(target_os = "macos")]
+        if let Some((deadline, restore_auto)) = self.pending_mac_overlay {
+            if Instant::now() >= deadline {
+                self.pending_mac_overlay = None;
+                let capturer = ScreenCapturer::new();
+                let (screen_bounds, bg_texture, capture_error) = match capturer.capture_main_display()
+                {
+                    Ok((bounds, bgr)) => {
+                        let mut rgba = Vec::with_capacity(bgr.width * bgr.height * 4);
+                        for px in bgr.data.chunks_exact(3) {
+                            rgba.push(px[2]);
+                            rgba.push(px[1]);
+                            rgba.push(px[0]);
+                            rgba.push(255);
+                        }
+                        let color_img =
+                            egui::ColorImage::from_rgba_unmultiplied([bgr.width, bgr.height], &rgba);
+                        let tex = ctx.load_texture(
+                            "mac_overlay_screen_bg",
+                            color_img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        (Some(bounds), Some(tex), None)
+                    }
+                    Err(err) => (None, None, Some(err)),
+                };
+
+                self.mac_overlay = Some(MacOverlayCalibration {
+                    step: 0,
+                    drag_start: None,
+                    drag_current: None,
+                    board_region: None,
+                    restore_auto,
+                    screen_bounds,
+                    bg_texture,
+                    capture_error,
+                });
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+
         // Debounce 寫回辨識頻率至設定檔
         if let Some(deadline) = self.pending_profile_save_at {
             if Instant::now() >= deadline {
@@ -527,7 +680,53 @@ impl AssistantApp {
 
 impl eframe::App for AssistantApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_events(ctx);
+        #[cfg(target_os = "macos")]
+        {
+            if !self.mac_permissions.all_granted() {
+                // 尚未完成授權前，強制維持一般視窗層級，避免最上層置頂擋到系統授權對話框
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::Normal,
+                ));
+                self.mac_topmost_synced = false;
+
+                if !self.mac_initial_prompt_done {
+                    self.mac_initial_prompt_done = true;
+                    if !self.mac_permissions.screen_recording {
+                        let _ = request_screen_recording_permission();
+                    } else if !self.mac_permissions.accessibility {
+                        let _ = request_accessibility_permission();
+                    }
+                    self.mac_permissions = check_mac_permissions();
+                } else if self.mac_last_perm_check.elapsed() >= Duration::from_millis(800) {
+                    self.mac_last_perm_check = Instant::now();
+                    self.mac_permissions = check_mac_permissions();
+                }
+
+                if self.mac_permissions.all_granted() {
+                    self.mac_perm_note = None;
+                    self.ensure_services_started(ctx);
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(800));
+                }
+            }
+
+            if self.mac_permissions.all_granted() {
+                self.ensure_services_started(ctx);
+                if !self.mac_topmost_synced {
+                    self.mac_topmost_synced = true;
+                    let level = if self.topmost {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    };
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+                }
+            }
+        }
+
+        if self.mac_permissions.all_granted() {
+            self.poll_events(ctx);
+        }
 
         // 底部狀態列
         egui::TopBottomPanel::bottom("status_bar")
@@ -551,6 +750,62 @@ impl eframe::App for AssistantApp {
                     .inner_margin(egui::Margin::same(8.0)),
             )
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                #[cfg(target_os = "macos")]
+                if !self.mac_permissions.all_granted() {
+                    match draw_mac_permission_gate(
+                        ui,
+                        self.mac_permissions,
+                        self.mac_perm_note.as_deref(),
+                    ) {
+                        MacPermissionAction::None => {}
+                        MacPermissionAction::RequestScreenRecording => {
+                            let granted = request_screen_recording_permission();
+                            self.mac_permissions = check_mac_permissions();
+                            if !granted && !self.mac_permissions.screen_recording {
+                                self.mac_perm_note = Some(
+                                    "已送出螢幕錄製請求；若系統未彈窗，請點擊「開啟系統設定」手動勾選，並重新啟動本 App。"
+                                        .to_string(),
+                                );
+                                open_screen_recording_settings();
+                            }
+                        }
+                        MacPermissionAction::OpenScreenRecordingSettings => {
+                            open_screen_recording_settings();
+                        }
+                        MacPermissionAction::RequestAccessibility => {
+                            let _ = request_accessibility_permission();
+                            self.mac_permissions = check_mac_permissions();
+                            if !self.mac_permissions.accessibility {
+                                self.mac_perm_note = Some(
+                                    "請在系統「輔助使用」清單勾選 Block Blast Assistant，勾選後將自動解鎖。"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        MacPermissionAction::OpenAccessibilitySettings => {
+                            open_accessibility_settings();
+                        }
+                        MacPermissionAction::Recheck => {
+                            self.mac_permissions = check_mac_permissions();
+                            if self.mac_permissions.all_granted() {
+                                self.mac_perm_note = None;
+                            } else {
+                                self.mac_perm_note = Some(
+                                    "尚未偵測到全部權限；若剛開啟「螢幕錄製」，請重啟 App 後再試。"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    if self.mac_permissions.all_granted() {
+                        self.ensure_services_started(ctx);
+                    }
+                    return;
+                }
+
                 // 1. 頂部控制面板
                 egui::Frame::none()
                     .fill(BG_PANEL)
@@ -738,7 +993,7 @@ impl eframe::App for AssistantApp {
                                                 .add_enabled(self.plan.is_some(), drag_btn)
                                                 .clicked()
                                             {
-                                                self.trigger_auto_drag(ctx);
+                                                self.trigger_auto_drag(ctx, false);
                                             }
                                         }
                                     },
@@ -790,6 +1045,68 @@ impl eframe::App for AssistantApp {
                                     }
                                 }
                             });
+
+                            let cur_cfg = AutoDragConfig {
+                                hold_ms: self.drag_hold_ms,
+                                duration_ms: self.drag_duration_ms,
+                                offset_cells_y: self.drag_offset_cells_y,
+                                pre_focus_click: self.drag_pre_focus_click,
+                                ..AutoDragConfig::default()
+                            };
+                            match draw_drag_debug_panel(
+                                ui,
+                                &mut self.drag_debug_enabled,
+                                &mut self.drag_pre_focus_click,
+                                self.plan.is_some() && self.profile.is_some(),
+                                is_dragging,
+                                &self.drag_sessions,
+                                cur_cfg,
+                                self.last_export_path.as_deref(),
+                            ) {
+                                DragDebugAction::None => {}
+                                DragDebugAction::RunSingleStepTest => {
+                                    self.trigger_auto_drag(ctx, true);
+                                }
+                                DragDebugAction::ExportReport => {
+                                    match export_human_readable_report(&self.drag_sessions, None) {
+                                        Ok(path) => {
+                                            let p = path.display().to_string();
+                                            self.status_text =
+                                                format!("✅ 已匯出拖曳 Debug 報告：{p}");
+                                            self.last_export_path = Some(p);
+                                        }
+                                        Err(err) => {
+                                            self.status_text = format!("匯出報告失敗：{err}");
+                                        }
+                                    }
+                                }
+                                DragDebugAction::TagSession { session_id, tag } => {
+                                    let _ = update_session_tag(session_id, tag, "", None);
+                                    if let Some(rec) = self
+                                        .drag_sessions
+                                        .iter_mut()
+                                        .find(|s| s.session_id == session_id)
+                                    {
+                                        rec.user_tag = tag;
+                                    }
+                                    self.status_text =
+                                        format!("已標記測試結果：{}", tag.label());
+                                }
+                                DragDebugAction::ApplySuggestedConfig { config, reason } => {
+                                    self.drag_hold_ms = config.hold_ms;
+                                    self.drag_duration_ms = config.duration_ms;
+                                    self.drag_offset_cells_y = config.offset_cells_y;
+                                    self.drag_pre_focus_click = config.pre_focus_click;
+                                    if let Some(ref mut p) = self.profile {
+                                        p.drag_hold_ms = config.hold_ms;
+                                        p.drag_duration_ms = config.duration_ms;
+                                        p.drag_offset_cells_y = config.offset_cells_y;
+                                        self.pending_profile_save_at =
+                                            Some(Instant::now() + Duration::from_millis(200));
+                                    }
+                                    self.status_text = format!("🧠 已套用訓練建議：{reason}");
+                                }
+                            }
                         }
                     });
 
@@ -915,6 +1232,7 @@ impl eframe::App for AssistantApp {
                     self.editor =
                         Some(ShapeEditorState::open(slot_idx, self.tray_shapes[slot_idx].as_ref()));
                 }
+                    });
             });
 
         // 5×5 方塊手動編輯彈窗
@@ -942,12 +1260,17 @@ impl AssistantApp {
 
         let mut finish_with: Option<(Option<Region>, Option<Region>, bool)> = None;
         let viewport_id = egui::ViewportId::from_hash_of("mac_region_selector");
-        let builder = egui::ViewportBuilder::default()
+        let mut builder = egui::ViewportBuilder::default()
             .with_title("螢幕區域框選")
             .with_decorations(false)
-            .with_transparent(true)
-            .with_always_on_top()
-            .with_maximized(true);
+            .with_always_on_top();
+        if let Some(bounds) = overlay.screen_bounds {
+            builder = builder
+                .with_position([bounds.left as f32, bounds.top as f32])
+                .with_inner_size([bounds.width as f32, bounds.height as f32]);
+        } else {
+            builder = builder.with_transparent(true).with_maximized(true);
+        }
 
         ctx.show_viewport_immediate(viewport_id, builder, |ov_ctx, _class| {
             let esc = ov_ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -957,15 +1280,39 @@ impl AssistantApp {
                 return;
             }
 
-            let outer_origin = ov_ctx
-                .input(|i| i.viewport().outer_rect)
-                .map(|r| r.min)
+            let outer_origin = overlay
+                .screen_bounds
+                .map(|b| egui::pos2(b.left as f32, b.top as f32))
+                .or_else(|| ov_ctx.input(|i| i.viewport().outer_rect).map(|r| r.min))
                 .unwrap_or(egui::Pos2::ZERO);
 
+            let frame_fill = if overlay.bg_texture.is_some() {
+                Color32::from_rgb(11, 17, 32)
+            } else {
+                Color32::from_rgba_unmultiplied(11, 17, 32, 90)
+            };
+
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(Color32::from_rgba_unmultiplied(11, 17, 32, 90)))
+                .frame(egui::Frame::none().fill(frame_fill))
                 .show(ov_ctx, |ui| {
                     let rect = ui.max_rect();
+                    let painter = ui.painter();
+
+                    // 先鋪滿主螢幕截圖底圖，避免 macOS 透明視窗呈現全黑
+                    if let Some(ref tex) = overlay.bg_texture {
+                        painter.image(
+                            tex.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        painter.rect_filled(
+                            rect,
+                            Rounding::ZERO,
+                            Color32::from_rgba_unmultiplied(11, 17, 32, 85),
+                        );
+                    }
+
                     let resp = ui.interact(
                         rect,
                         ui.id().with("mac_drag_canvas"),
@@ -1008,21 +1355,22 @@ impl AssistantApp {
                         }
                     }
 
-                    let painter = ui.painter();
-                    let prompt = if overlay.step == 0 {
-                        "步驟 1/2：請拖曳框選「8×8 棋盤」範圍（按 Esc 取消）"
+                    let prompt = if let Some(ref err) = overlay.capture_error {
+                        format!("⚠️ {err}（按 Esc 取消）")
+                    } else if overlay.step == 0 {
+                        "步驟 1/2：請拖曳框選「8×8 棋盤」範圍（按 Esc 取消）".to_string()
                     } else {
-                        "步驟 2/2：請拖曳框選「下方三個待放方塊」區域（按 Esc 取消）"
+                        "步驟 2/2：請拖曳框選「下方三個待放方塊」區域（按 Esc 取消）".to_string()
                     };
 
                     let banner_rect = egui::Rect::from_center_size(
                         egui::pos2(rect.center().x, 42.0),
-                        egui::vec2(520.0, 40.0),
+                        egui::vec2(620.0, 40.0),
                     );
                     painter.rect_filled(
                         banner_rect,
                         Rounding::same(8.0),
-                        Color32::from_rgba_unmultiplied(15, 23, 42, 230),
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 235),
                     );
                     painter.rect_stroke(
                         banner_rect,
@@ -1033,7 +1381,7 @@ impl AssistantApp {
                         banner_rect.center(),
                         egui::Align2::CENTER_CENTER,
                         prompt,
-                        egui::FontId::proportional(15.0),
+                        egui::FontId::proportional(14.5),
                         Color32::WHITE,
                     );
 
@@ -1042,12 +1390,19 @@ impl AssistantApp {
                         painter.rect_filled(
                             sel,
                             Rounding::ZERO,
-                            Color32::from_rgba_unmultiplied(56, 189, 248, 40),
+                            Color32::from_rgba_unmultiplied(56, 189, 248, 45),
                         );
                         painter.rect_stroke(
                             sel,
                             Rounding::ZERO,
-                            Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)),
+                            Stroke::new(2.5_f32, Color32::from_rgb(34, 211, 238)),
+                        );
+                        painter.text(
+                            egui::pos2(sel.min.x + 6.0, (sel.min.y - 22.0).max(68.0)),
+                            egui::Align2::LEFT_TOP,
+                            format!("{} × {}", sel.width().round() as i32, sel.height().round() as i32),
+                            egui::FontId::proportional(14.0),
+                            Color32::from_rgb(248, 250, 252),
                         );
                     }
                 });

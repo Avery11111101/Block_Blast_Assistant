@@ -262,6 +262,47 @@ impl ScreenCapturer {
         }
     }
 
+    /// 擷取 macOS 主螢幕完整畫面，並回傳主螢幕邏輯座標範圍與影像（供框選底圖使用）。
+    #[cfg(target_os = "macos")]
+    pub fn capture_main_display(&self) -> Result<(Region, BgrImage), String> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGPoint {
+            x: f64,
+            y: f64,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGSize {
+            width: f64,
+            height: f64,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGRect {
+            origin: CGPoint,
+            size: CGSize,
+        }
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGMainDisplayID() -> u32;
+            fn CGDisplayBounds(display: u32) -> CGRect;
+        }
+
+        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let region = Region::new(
+            bounds.origin.x.round() as i32,
+            bounds.origin.y.round() as i32,
+            (bounds.size.width.round() as i32).max(1),
+            (bounds.size.height.round() as i32).max(1),
+        );
+        let img = self.capture_region(region)?;
+        Ok((region, img))
+    }
+
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn capture_region(&self, _region: Region) -> Result<BgrImage, String> {
         Err("螢幕擷取僅支援 Windows 與 macOS 平台".to_string())

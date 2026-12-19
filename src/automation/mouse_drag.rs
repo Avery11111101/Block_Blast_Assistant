@@ -1,14 +1,25 @@
-//! macOS 滑鼠事件合成：支援長壓方塊放大等待、平滑拖曳與格位偏移校準。
+//! macOS 滑鼠事件合成：支援長壓方塊放大等待、平滑拖曳、格位偏移校準與訓練 Debug 紀錄。
 
+use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::Ordering;
-use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "macos")]
 use std::thread;
 #[cfg(target_os = "macos")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::models::{PlacementStep, Region, SolutionPlan};
+#[cfg(target_os = "macos")]
+use crate::automation::drag_debug::{
+    analyze_board_delta, compute_tray_slot_energy, DragStepDebugRecord,
+};
+use crate::automation::drag_debug::{
+    now_millis, AutoDragConfigSnapshot, DragOutcomeTag, DragSessionDebugRecord,
+};
+#[cfg(target_os = "macos")]
+use crate::capture::screen_capture::ScreenCapturer;
+use crate::models::{CalibrationProfile, PlacementStep, Region, SolutionPlan};
+#[cfg(target_os = "macos")]
+use crate::vision::board_detector::BoardDetector;
 
 /// 自動拖曳參數（專為 iPhone 鏡像操作設計）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,6 +32,12 @@ pub struct AutoDragConfig {
     pub offset_cells_y: f32,
     /// 每放完一塊後的停頓時間（毫秒），等待消除動畫完成。
     pub step_pause_ms: u64,
+    /// 開始拖曳前先輕點視窗邊緣確保取得焦點（避免 iPhone 鏡像首次拖曳被吃掉）。
+    pub pre_focus_click: bool,
+    /// 平滑拖曳插值步數。
+    pub drag_steps: usize,
+    /// 到達目標座標後放開左鍵前的穩定停頓時間（毫秒）。
+    pub settle_ms: u64,
 }
 
 impl Default for AutoDragConfig {
@@ -30,6 +47,9 @@ impl Default for AutoDragConfig {
             duration_ms: 260,
             offset_cells_y: -1.8,
             step_pause_ms: 340,
+            pre_focus_click: true,
+            drag_steps: 24,
+            settle_ms: 90,
         }
     }
 }
@@ -85,6 +105,44 @@ pub fn execute_plan_drag(
     config: AutoDragConfig,
     abort: &AtomicBool,
 ) -> Result<usize, String> {
+    let dummy_profile = CalibrationProfile {
+        board_region,
+        tray_region,
+        relative_to_window: false,
+        window_title: None,
+        colors: Default::default(),
+        detect_hz: 5.0,
+        recalc_interval_sec: 3.0,
+        drag_hold_ms: config.hold_ms,
+        drag_duration_ms: config.duration_ms,
+        drag_offset_cells_y: config.offset_cells_y,
+    };
+    let session = execute_plan_drag_with_debug(
+        &dummy_profile,
+        board_region,
+        tray_region,
+        plan,
+        config,
+        false,
+        false,
+        abort,
+    )?;
+    Ok(session.completed_steps)
+}
+
+/// 執行自動拖曳並產出完整訓練 Debug 紀錄（含步驟耗時與視覺驗證比對）。
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_plan_drag_with_debug(
+    profile: &CalibrationProfile,
+    board_region: Region,
+    tray_region: Region,
+    plan: &SolutionPlan,
+    config: AutoDragConfig,
+    single_step_only: bool,
+    verify_capture: bool,
+    abort: &AtomicBool,
+) -> Result<DragSessionDebugRecord, String> {
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -119,6 +177,13 @@ pub fn execute_plan_drag(
     const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
     const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
 
+    let session_id = now_millis();
+    let total_planned_steps = if single_step_only {
+        plan.steps.len().min(1)
+    } else {
+        plan.steps.len()
+    };
+
     let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID) };
     if source.is_null() {
         return Err("無法建立 macOS 滑鼠事件來源，請確認「輔助使用」權限已開啟".to_string());
@@ -137,20 +202,54 @@ pub fn execute_plan_drag(
         }
     };
 
+    let capturer = ScreenCapturer::new();
+    let detector = BoardDetector::default();
+    let mut pre_focus_done = false;
     let mut completed = 0usize;
-    for (idx, step) in plan.steps.iter().enumerate() {
+    let mut step_records = Vec::new();
+
+    for (idx, step) in plan.steps.iter().take(total_planned_steps).enumerate() {
         if abort.load(Ordering::Relaxed) {
             break;
         }
+
+        // 若啟用預先喚醒視窗，在第一步驟前輕點棋盤上方 8px 安全空白處
+        let mut did_focus_click = false;
+        if config.pre_focus_click && !pre_focus_done {
+            let fx = board_region.left as f64 + board_region.width as f64 * 0.5;
+            let fy = (board_region.top as f64 - 8.0).max(4.0);
+            post_mouse(K_CG_EVENT_MOUSE_MOVED, fx, fy);
+            let _ = sleep_interruptible(25, abort);
+            post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, fx, fy);
+            let _ = sleep_interruptible(25, abort);
+            post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, fx, fy);
+            let _ = sleep_interruptible(90, abort);
+            pre_focus_done = true;
+            did_focus_click = true;
+        }
+
+        let pre_snap = if verify_capture {
+            capturer.capture_game_pair(profile, 1).ok().map(|(b, t)| {
+                let det = detector.detect(&b, Some(profile.colors));
+                let energy = compute_tray_slot_energy(&t, step.slot_index);
+                (det, energy)
+            })
+        } else {
+            None
+        };
 
         let ((sx, sy), (tx, ty)) =
             compute_drag_points(board_region, tray_region, step, config.offset_cells_y);
 
         // 1. 移動到槽位中心並按下左鍵
+        let t_move_start = Instant::now();
         post_mouse(K_CG_EVENT_MOUSE_MOVED, sx, sy);
-        if !sleep_interruptible(30, abort) {
+        if !sleep_interruptible(35, abort) {
             break;
         }
+        let move_ms = t_move_start.elapsed().as_millis() as u64;
+
+        let t_hold_start = Instant::now();
         post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, sx, sy);
 
         // 2. 長壓等待方塊放大至與棋盤同比例
@@ -158,14 +257,16 @@ pub fn execute_plan_drag(
             post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, sx, sy);
             break;
         }
+        let down_hold_ms = t_hold_start.elapsed().as_millis() as u64;
 
         // 3. 平滑拖曳至目標格位（採用 ease-out 曲線減緩末端抖動）
-        let steps_n = 18usize;
-        let step_ms = (config.duration_ms.max(80) / steps_n as u64).max(8);
+        let steps_n = config.drag_steps.clamp(8, 60);
+        let step_ms = (config.duration_ms.max(80) / steps_n as u64).max(6);
         let mut last_x = sx;
         let mut last_y = sy;
         let mut aborted = false;
 
+        let t_drag_start = Instant::now();
         for i in 1..=steps_n {
             if abort.load(Ordering::Relaxed) {
                 aborted = true;
@@ -181,18 +282,101 @@ pub fn execute_plan_drag(
                 break;
             }
         }
+        let drag_ms = t_drag_start.elapsed().as_millis() as u64;
 
         if aborted {
             post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, last_x, last_y);
+            step_records.push(DragStepDebugRecord {
+                step_index: idx,
+                slot_index: step.slot_index,
+                shape_name: step.shape.name.clone(),
+                target_row: step.row,
+                target_col: step.col,
+                start_x: sx,
+                start_y: sy,
+                target_x: tx,
+                target_y: ty,
+                pre_focus_clicked: did_focus_click,
+                move_ms,
+                down_hold_ms,
+                drag_ms,
+                settle_ms: 0,
+                drag_steps: steps_n,
+                aborted: true,
+                pre_tray_slot_energy: pre_snap.as_ref().map(|(_, e)| *e),
+                post_tray_slot_energy: None,
+                tray_emptied: None,
+                pre_board_occupied: pre_snap.as_ref().map(|(d, _)| d.occupied_count()),
+                post_board_occupied: None,
+                added_board_cells: Vec::new(),
+                estimated_delta_row: None,
+                estimated_delta_col: None,
+            });
             break;
         }
 
         // 4. 末端微停頓對齊後放開
-        let _ = sleep_interruptible(55, abort);
+        let t_settle_start = Instant::now();
+        let _ = sleep_interruptible(config.settle_ms.clamp(20, 300), abort);
         post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, tx, ty);
+        let settle_ms = t_settle_start.elapsed().as_millis() as u64;
         completed += 1;
 
-        if idx + 1 < plan.steps.len() && !sleep_interruptible(config.step_pause_ms, abort) {
+        // 5. 若啟用視覺驗證，等待落子/消除動畫後再擷取比對
+        let (post_tray_energy, tray_emptied, post_occ, added_cells, d_row, d_col) =
+            if verify_capture {
+                let _ = sleep_interruptible(260, abort);
+                if let (Some((pre_det, pre_energy)), Ok((post_b, post_t))) =
+                    (&pre_snap, capturer.capture_game_pair(profile, 1))
+                {
+                    let post_det = detector.detect(&post_b, Some(profile.colors));
+                    let post_energy = compute_tray_slot_energy(&post_t, step.slot_index);
+                    let emptied = *pre_energy > 0.03 && post_energy < (*pre_energy * 0.45);
+                    let (added, dr, dc) =
+                        analyze_board_delta(pre_det, &post_det, step.row, step.col, &step.shape);
+                    (
+                        Some(post_energy),
+                        Some(emptied),
+                        Some(post_det.occupied_count()),
+                        added,
+                        dr,
+                        dc,
+                    )
+                } else {
+                    (None, None, None, Vec::new(), None, None)
+                }
+            } else {
+                (None, None, None, Vec::new(), None, None)
+            };
+
+        step_records.push(DragStepDebugRecord {
+            step_index: idx,
+            slot_index: step.slot_index,
+            shape_name: step.shape.name.clone(),
+            target_row: step.row,
+            target_col: step.col,
+            start_x: sx,
+            start_y: sy,
+            target_x: tx,
+            target_y: ty,
+            pre_focus_clicked: did_focus_click,
+            move_ms,
+            down_hold_ms,
+            drag_ms,
+            settle_ms,
+            drag_steps: steps_n,
+            aborted: false,
+            pre_tray_slot_energy: pre_snap.as_ref().map(|(_, e)| *e),
+            post_tray_slot_energy: post_tray_energy,
+            tray_emptied,
+            pre_board_occupied: pre_snap.as_ref().map(|(d, _)| d.occupied_count()),
+            post_board_occupied: post_occ,
+            added_board_cells: added_cells,
+            estimated_delta_row: d_row,
+            estimated_delta_col: d_col,
+        });
+
+        if idx + 1 < total_planned_steps && !sleep_interruptible(config.step_pause_ms, abort) {
             break;
         }
     }
@@ -201,7 +385,22 @@ pub fn execute_plan_drag(
         CFRelease(source);
     }
 
-    Ok(completed)
+    Ok(DragSessionDebugRecord {
+        session_id,
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        window_title: profile.window_title.clone(),
+        relative_to_window: profile.relative_to_window,
+        board_region,
+        tray_region,
+        config: AutoDragConfigSnapshot::from_config(config, single_step_only),
+        completed_steps: completed,
+        total_planned_steps,
+        error: None,
+        user_tag: DragOutcomeTag::Untagged,
+        user_note: String::new(),
+        steps: step_records,
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -213,4 +412,34 @@ pub fn execute_plan_drag(
     _abort: &AtomicBool,
 ) -> Result<usize, String> {
     Err("自動拖曳目前僅支援 macOS（iPhone 鏡像）".to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_plan_drag_with_debug(
+    profile: &CalibrationProfile,
+    board_region: Region,
+    tray_region: Region,
+    plan: &SolutionPlan,
+    config: AutoDragConfig,
+    single_step_only: bool,
+    _verify_capture: bool,
+    _abort: &AtomicBool,
+) -> Result<DragSessionDebugRecord, String> {
+    Ok(DragSessionDebugRecord {
+        session_id: now_millis(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        window_title: profile.window_title.clone(),
+        relative_to_window: profile.relative_to_window,
+        board_region,
+        tray_region,
+        config: AutoDragConfigSnapshot::from_config(config, single_step_only),
+        completed_steps: 0,
+        total_planned_steps: plan.steps.len(),
+        error: Some("自動拖曳目前僅支援 macOS（iPhone 鏡像）".to_string()),
+        user_tag: DragOutcomeTag::Untagged,
+        user_note: String::new(),
+        steps: Vec::new(),
+    })
 }

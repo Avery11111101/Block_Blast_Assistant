@@ -20,11 +20,31 @@
 
 ## 📥 取得與安裝
 
-### 方式一：直接下載執行檔（推薦）
+### 方式一：直接下載執行檔／安裝包（推薦）
 
 1. 前往本專案的 [GitHub Releases](../../releases) 頁面。
-2. 下載最新版本的 `block-blast-assistant.exe`（Windows x64）。
-3. 無需安裝任何執行環境，雙擊即可執行。
+2. 依系統下載對應版本：
+   - **Windows (x64)**：`block-blast-assistant.exe`（免安裝，雙擊即可執行）。
+   - **macOS (Apple Silicon & Intel Universal)**：`block-blast-assistant-macos-universal.dmg`（開啟後將 `Block Blast Assistant` 拖曳至 `Applications` 資料夾即可）。
+
+#### 🍎 macOS 安裝常見問題：「macOS 無法驗證開發者」怎麼辦？
+
+由於本開源專案未使用付費 Apple Developer ID 公證憑證（採用 Ad-hoc 簽章），首次開啟時 macOS Gatekeeper 可能會跳出 **「無法打開 "Block Blast Assistant"，因為無法驗證開發者」** 或 **「Apple 無法檢查其是否包含惡意軟體」**，請任選以下一種方式放行：
+
+- **方法 A：透過「系統設定」圖形介面放行（推薦）**
+  1. 先雙擊開啟一次 `Block Blast Assistant.app`，當跳出警告視窗時點擊 **「好」** 或 **「完成」**。
+  2. 開啟 **「系統設定」** → **「隱私權與安全性」**。
+  3. 往下捲動至「安全性」區塊，會看到 *「已阻擋使用 "Block Blast Assistant"，因為無法驗證開發者」*，點擊右側的 **「強制打開」**（或 **「仍要打開」**）並輸入密碼確認即可。
+- **方法 B：透過「終端機」指令一次移除隔離屬性**
+  將應用程式拖曳進 `應用程式 (Applications)` 資料夾後，開啟「終端機 (Terminal)」執行以下指令：
+  ```bash
+  xattr -cr "/Applications/Block Blast Assistant.app"
+  ```
+  執行完成後即可正常雙擊開啟。
+
+> **macOS 權限提示**：
+> - 若框選辨識區時看不到其他視窗畫面，請至 **「系統設定」→「隱私權與安全性」→「螢幕錄製」** 勾選 `Block Blast Assistant`。
+> - 若要使用「iPhone 鏡像自動拖曳」，請同時於 **「輔助使用」** 中勾選授權。
 
 ### 方式二：從原始碼建置
 
@@ -90,6 +110,12 @@ cargo run --release
 ```
 
 ## 📜 更新日誌 (Changelog)
+
+### v3.3.0
+- **macOS 權限先行引導與體驗修正**：新增「螢幕錄製」與「輔助使用」啟動檢查與引導畫面，授權完成前暫停最上層置頂以免遮擋系統對話框。
+- **macOS 框選黑畫面與視覺修正**：改以主螢幕擷取底圖渲染框選覆蓋層、補齊 Dock 應用程式圖示、提升 DMG 安裝背景檔名對比度，並將主視窗改為可自由縮放與捲動。
+- **自動拖曳訓練 Debug 模式**：新增單步測試、結果標記、自動參數建議與 Debug Log 匯出功能，協助調校不同裝置的拖曳參數。
+- **文件補充**：於 `README.md` 補齊 macOS Gatekeeper 安全性提示解除步驟。
 
 ### v3.2.0
 - **新增完整 macOS 原生支援**：實作 CoreGraphics 螢幕擷取與 Retina 縮放對齊、視窗清單追蹤、全域熱鍵監聽（`F8` / `F9` / `Esc`），以及透明覆蓋層兩步驟框選校準。
