@@ -13,7 +13,8 @@ pub fn select_screen_region(prompt_text: &str) -> Option<Region> {
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
         CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject,
-        InvalidateRect, Rectangle, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+        InvalidateRect, Rectangle, SelectObject, SetBkMode, SetTextColor, UpdateWindow,
+        CLEARTYPE_QUALITY,
         CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
         FF_SWISS, FW_BOLD, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
         TRANSPARENT,
@@ -24,7 +25,7 @@ pub fn select_screen_region(prompt_text: &str) -> Option<Region> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetSystemMetrics, LoadCursorW, PostQuitMessage, RegisterClassExW,
-        SetLayeredWindowAttributes, ShowWindow, TranslateMessage, UnregisterClassW, UpdateWindow,
+        SetLayeredWindowAttributes, ShowWindow, TranslateMessage, UnregisterClassW,
         CS_HREDRAW, CS_VREDRAW, IDC_CROSS, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED,

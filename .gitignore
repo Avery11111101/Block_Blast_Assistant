@@ -1,5 +1,6 @@
-# Rust 建置產物
+# Rust 建置產物與本機路徑設定
 /target/
+/.cargo/config.toml
 
 # AI 專用上下文記憶庫（依規範禁止推送至遠端）
 README.AI.md
