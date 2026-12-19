@@ -116,6 +116,8 @@ pub struct AssistantApp {
     drag_hold_ms: u64,
     drag_duration_ms: u64,
     drag_offset_cells_y: f32,
+    drag_gain_x: f32,
+    drag_gain_y: f32,
     drag_debug_enabled: bool,
     drag_pre_focus_click: bool,
     drag_sessions: Vec<DragSessionDebugRecord>,
@@ -194,8 +196,16 @@ impl AssistantApp {
             .clamp(80, 800);
         let drag_offset_cells_y = profile
             .as_ref()
-            .map_or(-1.8, |p| p.drag_offset_cells_y)
+            .map_or(-2.0, |p| p.drag_offset_cells_y)
             .clamp(-4.0, 1.5);
+        let drag_gain_x = profile
+            .as_ref()
+            .map_or(1.45, |p| p.drag_gain_x)
+            .clamp(0.8, 2.2);
+        let drag_gain_y = profile
+            .as_ref()
+            .map_or(1.45, |p| p.drag_gain_y)
+            .clamp(0.8, 2.2);
         let last_colors = profile.as_ref().map(|p| p.colors);
         let selected_window = profile
             .as_ref()
@@ -258,6 +268,8 @@ impl AssistantApp {
             drag_hold_ms,
             drag_duration_ms,
             drag_offset_cells_y,
+            drag_gain_x,
+            drag_gain_y,
             drag_debug_enabled: true,
             drag_pre_focus_click: true,
             drag_sessions: load_recent_drag_sessions(12, None),
@@ -410,6 +422,8 @@ impl AssistantApp {
             let drag_hold_ms = self.drag_hold_ms;
             let drag_duration_ms = self.drag_duration_ms;
             let drag_offset_cells_y = self.drag_offset_cells_y;
+            let drag_gain_x = self.drag_gain_x;
+            let drag_gain_y = self.drag_gain_y;
             let tx = self.ui_tx.clone();
             let repaint_ctx = ctx.clone();
 
@@ -431,6 +445,8 @@ impl AssistantApp {
                     drag_hold_ms,
                     drag_duration_ms,
                     drag_offset_cells_y,
+                    drag_gain_x,
+                    drag_gain_y,
                 );
 
                 let _ = tx.send(UiMessage::CalibrationDone {
@@ -477,6 +493,8 @@ impl AssistantApp {
             hold_ms: self.drag_hold_ms,
             duration_ms: self.drag_duration_ms,
             offset_cells_y: self.drag_offset_cells_y,
+            gain_x: self.drag_gain_x,
+            gain_y: self.drag_gain_y,
             ..AutoDragConfig::default()
         };
         config.pre_focus_click = self.drag_pre_focus_click;
@@ -610,6 +628,8 @@ impl AssistantApp {
             hold_ms: self.drag_hold_ms,
             duration_ms: self.drag_duration_ms,
             offset_cells_y: self.drag_offset_cells_y,
+            gain_x: self.drag_gain_x,
+            gain_y: self.drag_gain_y,
             pre_focus_click: self.drag_pre_focus_click,
             ..AutoDragConfig::default()
         };
@@ -619,10 +639,14 @@ impl AssistantApp {
             self.drag_hold_ms = next.hold_ms;
             self.drag_duration_ms = next.duration_ms;
             self.drag_offset_cells_y = next.offset_cells_y;
+            self.drag_gain_x = next.gain_x;
+            self.drag_gain_y = next.gain_y;
             if let Some(ref mut p) = self.profile {
                 p.drag_hold_ms = next.hold_ms;
                 p.drag_duration_ms = next.duration_ms;
                 p.drag_offset_cells_y = next.offset_cells_y;
+                p.drag_gain_x = next.gain_x;
+                p.drag_gain_y = next.gain_y;
                 self.pending_profile_save_at = Some(Instant::now() + Duration::from_millis(150));
             }
             self.manual_training_hint = None;
@@ -1215,10 +1239,56 @@ impl eframe::App for AssistantApp {
                                 }
                             });
 
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("水平倍率：")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.drag_gain_x, 0.8..=2.2)
+                                            .step_by(0.05)
+                                            .suffix("x"),
+                                    )
+                                    .changed()
+                                {
+                                    if let Some(ref mut p) = self.profile {
+                                        p.drag_gain_x = self.drag_gain_x;
+                                        self.pending_profile_save_at =
+                                            Some(Instant::now() + Duration::from_millis(400));
+                                    }
+                                }
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("垂直倍率：")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.drag_gain_y, 0.8..=2.2)
+                                            .step_by(0.05)
+                                            .suffix("x"),
+                                    )
+                                    .changed()
+                                {
+                                    if let Some(ref mut p) = self.profile {
+                                        p.drag_gain_y = self.drag_gain_y;
+                                        self.pending_profile_save_at =
+                                            Some(Instant::now() + Duration::from_millis(400));
+                                    }
+                                }
+                            });
+
                             let cur_cfg = AutoDragConfig {
                                 hold_ms: self.drag_hold_ms,
                                 duration_ms: self.drag_duration_ms,
                                 offset_cells_y: self.drag_offset_cells_y,
+                                gain_x: self.drag_gain_x,
+                                gain_y: self.drag_gain_y,
                                 pre_focus_click: self.drag_pre_focus_click,
                                 ..AutoDragConfig::default()
                             };
@@ -1299,11 +1369,15 @@ impl eframe::App for AssistantApp {
                                     self.drag_hold_ms = config.hold_ms;
                                     self.drag_duration_ms = config.duration_ms;
                                     self.drag_offset_cells_y = config.offset_cells_y;
+                                    self.drag_gain_x = config.gain_x;
+                                    self.drag_gain_y = config.gain_y;
                                     self.drag_pre_focus_click = config.pre_focus_click;
                                     if let Some(ref mut p) = self.profile {
                                         p.drag_hold_ms = config.hold_ms;
                                         p.drag_duration_ms = config.duration_ms;
                                         p.drag_offset_cells_y = config.offset_cells_y;
+                                        p.drag_gain_x = config.gain_x;
+                                        p.drag_gain_y = config.gain_y;
                                         self.pending_profile_save_at =
                                             Some(Instant::now() + Duration::from_millis(200));
                                     }
@@ -1475,6 +1549,8 @@ impl AssistantApp {
             let drag_hold_ms = self.drag_hold_ms;
             let drag_duration_ms = self.drag_duration_ms;
             let drag_offset_cells_y = self.drag_offset_cells_y;
+            let drag_gain_x = self.drag_gain_x;
+            let drag_gain_y = self.drag_gain_y;
             let tx = self.ui_tx.clone();
             let repaint_ctx = ctx.clone();
 
@@ -1489,6 +1565,8 @@ impl AssistantApp {
                     drag_hold_ms,
                     drag_duration_ms,
                     drag_offset_cells_y,
+                    drag_gain_x,
+                    drag_gain_y,
                 );
                 let _ = tx.send(UiMessage::CalibrationDone {
                     profile: new_profile,
@@ -1512,6 +1590,8 @@ fn build_calibrated_profile(
     drag_hold_ms: u64,
     drag_duration_ms: u64,
     drag_offset_cells_y: f32,
+    drag_gain_x: f32,
+    drag_gain_y: f32,
 ) -> Option<CalibrationProfile> {
     let (abs_board, abs_tray) = (board_reg?, tray_reg?);
     let capturer = ScreenCapturer::new();
@@ -1538,6 +1618,8 @@ fn build_calibrated_profile(
             drag_hold_ms,
             drag_duration_ms,
             drag_offset_cells_y,
+            drag_gain_x,
+            drag_gain_y,
             board_region: abs_board.offset(-win.region.left, -win.region.top),
             tray_region: abs_tray.offset(-win.region.left, -win.region.top),
             colors,
@@ -1551,6 +1633,8 @@ fn build_calibrated_profile(
             drag_hold_ms,
             drag_duration_ms,
             drag_offset_cells_y,
+            drag_gain_x,
+            drag_gain_y,
             board_region: abs_board,
             tray_region: abs_tray,
             colors,

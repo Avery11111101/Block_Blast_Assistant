@@ -68,7 +68,15 @@ fn default_drag_duration_ms() -> u64 {
 }
 
 fn default_drag_offset_cells_y() -> f32 {
-    -1.8
+    -2.0
+}
+
+fn default_drag_gain_x() -> f32 {
+    1.45
+}
+
+fn default_drag_gain_y() -> f32 {
+    1.45
 }
 
 /// CIE LAB 色彩校準參數（抵抗低畫質與偏色，數值採 OpenCV 8-bit 縮放慣例）。
@@ -119,6 +127,12 @@ pub struct CalibrationProfile {
     /// 手機/iPhone 鏡像拖曳時方塊相對於游標的垂直偏移（以棋盤格數為單位，負值代表方塊在游標上方）。
     #[serde(default = "default_drag_offset_cells_y")]
     pub drag_offset_cells_y: f32,
+    /// 手機/iPhone 鏡像拖曳時的水平位移放大倍率（>1 代表方塊比游標移動更快）。
+    #[serde(default = "default_drag_gain_x")]
+    pub drag_gain_x: f32,
+    /// 手機/iPhone 鏡像拖曳時的垂直位移放大倍率（>1 代表方塊比游標移動更快）。
+    #[serde(default = "default_drag_gain_y")]
+    pub drag_gain_y: f32,
     pub board_region: Region,
     pub tray_region: Region,
     #[serde(default)]

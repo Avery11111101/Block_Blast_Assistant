@@ -36,6 +36,9 @@ pub struct ManualDragSample {
     pub duration_ms: u64,
     pub offset_cells_y: f32,
     pub used_actual_cells: bool,
+    pub actual_block_center_x: f64,
+    pub actual_block_center_y: f64,
+    pub cell_h: f64,
     pub down_pos: (f64, f64),
     pub up_pos: (f64, f64),
 }
@@ -136,23 +139,34 @@ pub fn compute_sample_from_release(
         }
     }
 
+    let cell_w = target.board_region.width.max(1) as f64 / 8.0;
     let cell_h = target.board_region.height.max(1) as f64 / 8.0;
 
-    let (block_center_y, used_actual_cells) = if added.len() == target.shape.cells.len() {
-        let min_r = added.iter().map(|&(r, _)| r).min().unwrap_or(0);
-        let max_r = added.iter().map(|&(r, _)| r).max().unwrap_or(0);
-        let span_h = (max_r - min_r + 1) as f64;
-        let center_y =
-            target.board_region.top as f64 + (min_r as f64 + span_h * 0.5) * cell_h;
-        (center_y, true)
-    } else if post_board.occupied_count() < pre_board.occupied_count()
-        || tray_emptied == Some(true)
-    {
-        // 若剛好觸發消行導致部分格子消失，退回使用指定目標的理論中心
-        (target.expected_block_center_y, false)
-    } else {
-        return Err("未偵測到方塊成功放入棋盤（可能沒抓起或放回原位），請再試一次".to_string());
-    };
+    let (block_center_x, block_center_y, used_actual_cells) =
+        if added.len() == target.shape.cells.len() {
+            let min_r = added.iter().map(|&(r, _)| r).min().unwrap_or(0);
+            let max_r = added.iter().map(|&(r, _)| r).max().unwrap_or(0);
+            let min_c = added.iter().map(|&(_, c)| c).min().unwrap_or(0);
+            let max_c = added.iter().map(|&(_, c)| c).max().unwrap_or(0);
+            let span_h = (max_r - min_r + 1) as f64;
+            let span_w = (max_c - min_c + 1) as f64;
+            let center_x =
+                target.board_region.left as f64 + (min_c as f64 + span_w * 0.5) * cell_w;
+            let center_y =
+                target.board_region.top as f64 + (min_r as f64 + span_h * 0.5) * cell_h;
+            (center_x, center_y, true)
+        } else if post_board.occupied_count() < pre_board.occupied_count()
+            || tray_emptied == Some(true)
+        {
+            // 若剛好觸發消行導致部分格子消失，退回使用指定目標的理論中心
+            (
+                target.expected_block_center_x,
+                target.expected_block_center_y,
+                false,
+            )
+        } else {
+            return Err("未偵測到方塊成功放入棋盤（可能沒抓起或放回原位），請再試一次".to_string());
+        };
 
     let raw_offset_y = ((block_center_y - up_pos.1) / cell_h) as f32;
     let offset_cells_y = raw_offset_y.clamp(-4.5, 2.0);
@@ -166,6 +180,9 @@ pub fn compute_sample_from_release(
         duration_ms: duration_ms.clamp(100, 1200),
         offset_cells_y,
         used_actual_cells,
+        actual_block_center_x: block_center_x,
+        actual_block_center_y: block_center_y,
+        cell_h,
         down_pos,
         up_pos,
     })
@@ -191,7 +208,8 @@ fn median_u64(values: &mut [u64]) -> u64 {
     }
 }
 
-/// 彙總多次人工拖曳樣本（取中位數抗極端值），產出校準後的 `AutoDragConfig` 與說明。
+/// 彙總多次人工拖曳樣本：使用最小平方法擬合 `gain_x`、`gain_y` 與 `offset_cells_y`，
+/// 樣本數不足或跨度太小時自動退回穩健估計，產出校準後的 `AutoDragConfig` 與說明。
 pub fn summarize_training_samples(
     samples: &[ManualDragSample],
     current: AutoDragConfig,
@@ -200,21 +218,73 @@ pub fn summarize_training_samples(
         return None;
     }
 
-    let mut offsets: Vec<f32> = samples.iter().map(|s| s.offset_cells_y).collect();
     let mut holds: Vec<u64> = samples.iter().map(|s| s.hold_ms).collect();
     let mut durations: Vec<u64> = samples.iter().map(|s| s.duration_ms).collect();
+    let avg_cell_h = (samples.iter().map(|s| s.cell_h).sum::<f64>() / samples.len() as f64).max(1.0);
+
+    // 1. 垂直方向：dy_block = lift_px + gain_y * dy_cursor
+    //    其中 dy_cursor = up_y - down_y, dy_block = actual_by - down_y
+    let n = samples.len() as f64;
+    let dy_pairs: Vec<(f64, f64)> = samples
+        .iter()
+        .map(|s| (s.up_pos.1 - s.down_pos.1, s.actual_block_center_y - s.down_pos.1))
+        .collect();
+    let mean_x = dy_pairs.iter().map(|&(x, _)| x).sum::<f64>() / n;
+    let mean_y = dy_pairs.iter().map(|&(_, y)| y).sum::<f64>() / n;
+    let var_x = dy_pairs.iter().map(|&(x, _)| (x - mean_x).powi(2)).sum::<f64>();
+    let cov_xy = dy_pairs
+        .iter()
+        .map(|&(x, y)| (x - mean_x) * (y - mean_y))
+        .sum::<f64>();
+
+    let (gain_y, offset_cells_y) = if samples.len() >= 2 && var_x >= (0.8 * avg_cell_h).powi(2) {
+        let fitted_gy = (cov_xy / var_x).clamp(0.8, 2.2);
+        let fitted_lift_px = mean_y - fitted_gy * mean_x;
+        let fitted_off = (fitted_lift_px / avg_cell_h) as f32;
+        (fitted_gy as f32, fitted_off.clamp(-4.0, 1.5))
+    } else {
+        // 樣本跨度不足：沿用現有 gain_y 反推 lift_offset 中位數
+        let gy = current.gain_y.clamp(0.8, 2.2) as f64;
+        let mut lifts: Vec<f32> = samples
+            .iter()
+            .map(|s| {
+                let dy_cur = s.up_pos.1 - s.down_pos.1;
+                let dy_blk = s.actual_block_center_y - s.down_pos.1;
+                ((dy_blk - gy * dy_cur) / s.cell_h.max(1.0)) as f32
+            })
+            .collect();
+        (gy as f32, median_f32(&mut lifts).clamp(-4.0, 1.5))
+    };
+
+    // 2. 水平方向（假設零截距）：dx_block = gain_x * dx_cursor
+    let dx_pairs: Vec<(f64, f64)> = samples
+        .iter()
+        .map(|s| (s.up_pos.0 - s.down_pos.0, s.actual_block_center_x - s.down_pos.0))
+        .collect();
+    let sum_dx2 = dx_pairs.iter().map(|&(dx, _)| dx * dx).sum::<f64>();
+    let sum_dx_db = dx_pairs.iter().map(|&(dx, db)| dx * db).sum::<f64>();
+    let gain_x = if sum_dx2 >= (1.2 * avg_cell_h).powi(2) {
+        (sum_dx_db / sum_dx2).clamp(0.8, 2.2) as f32
+    } else {
+        // 水平跨度太小時與垂直倍率連動
+        gain_y
+    };
 
     let next = AutoDragConfig {
-        offset_cells_y: median_f32(&mut offsets).clamp(-4.0, 1.5),
+        offset_cells_y,
+        gain_x,
+        gain_y,
         hold_ms: median_u64(&mut holds).clamp(80, 450),
         duration_ms: median_u64(&mut durations).clamp(120, 800),
         ..current
     };
 
     let summary = format!(
-        "完成 {} 次人工拖曳訓練：offset_y = {:.2} 格、長壓 = {}ms、拖曳 = {}ms",
+        "完成 {} 次人工拖曳訓練：offset_y = {:.2} 格、gain = ({:.2}, {:.2})、長壓 = {}ms、拖曳 = {}ms",
         samples.len(),
         next.offset_cells_y,
+        next.gain_x,
+        next.gain_y,
         next.hold_ms,
         next.duration_ms
     );

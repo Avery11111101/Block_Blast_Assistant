@@ -30,6 +30,10 @@ pub struct AutoDragConfig {
     pub duration_ms: u64,
     /// 拖曳時方塊相對於游標的垂直偏移（以棋盤格為單位，負值代表方塊浮在游標上方）。
     pub offset_cells_y: f32,
+    /// 拖曳時水平位移放大倍率（>1 代表方塊比游標移動更快）。
+    pub gain_x: f32,
+    /// 拖曳時垂直位移放大倍率（>1 代表方塊比游標移動更快）。
+    pub gain_y: f32,
     /// 每放完一塊後的停頓時間（毫秒），等待消除動畫完成。
     pub step_pause_ms: u64,
     /// 開始拖曳前先輕點視窗邊緣確保取得焦點（避免 iPhone 鏡像首次拖曳被吃掉）。
@@ -45,7 +49,9 @@ impl Default for AutoDragConfig {
         Self {
             hold_ms: 160,
             duration_ms: 260,
-            offset_cells_y: -1.8,
+            offset_cells_y: -2.0,
+            gain_x: 1.45,
+            gain_y: 1.45,
             step_pause_ms: 340,
             pre_focus_click: true,
             drag_steps: 24,
@@ -54,12 +60,14 @@ impl Default for AutoDragConfig {
     }
 }
 
-/// 計算單一步驟在螢幕上的「起點（槽位中心）」與「終點（補償長壓放大與手指偏移後的游標目標）」。
-pub fn compute_drag_points(
+/// 計算單一步驟在螢幕上的「起點（槽位中心）」與「終點（補償抓取上浮與位移倍率後的游標目標）」。
+pub fn compute_drag_points_with_gain(
     board_region: Region,
     tray_region: Region,
     step: &PlacementStep,
     offset_cells_y: f32,
+    gain_x: f32,
+    gain_y: f32,
 ) -> ((f64, f64), (f64, f64)) {
     let slot_idx = step.slot_index.clamp(0, 2) as f64;
     let slot_w = tray_region.width.max(1) as f64 / 3.0;
@@ -75,11 +83,25 @@ pub fn compute_drag_points(
     let block_center_x = board_region.left as f64 + (step.col as f64 + shape_w * 0.5) * cell_w;
     let block_center_y = board_region.top as f64 + (step.row as f64 + shape_h * 0.5) * cell_h;
 
-    // 若方塊浮在游標上方 offset_cells_y（例如 -1.8 格），游標需停在目標中心下方 1.8 格處。
-    let target_x = block_center_x;
-    let target_y = block_center_y - (offset_cells_y as f64) * cell_h;
+    // 仿射位移模型：block_pos = start_pos + lift_offset + gain * (cursor_pos - start_pos)
+    // 反推游標目標：cursor_pos = start_pos + (block_pos - lift_offset - start_pos) / gain
+    let gx = (gain_x as f64).clamp(0.5, 3.0);
+    let gy = (gain_y as f64).clamp(0.5, 3.0);
+    let lifted_target_y = block_center_y - (offset_cells_y as f64) * cell_h;
+    let target_x = start_x + (block_center_x - start_x) / gx;
+    let target_y = start_y + (lifted_target_y - start_y) / gy;
 
     ((start_x, start_y), (target_x, target_y))
+}
+
+/// 計算單一步驟在螢幕上的「起點（槽位中心）」與「終點（不套用位移倍率，保留舊版 API 相容）」。
+pub fn compute_drag_points(
+    board_region: Region,
+    tray_region: Region,
+    step: &PlacementStep,
+    offset_cells_y: f32,
+) -> ((f64, f64), (f64, f64)) {
+    compute_drag_points_with_gain(board_region, tray_region, step, offset_cells_y, 1.0, 1.0)
 }
 
 #[cfg(target_os = "macos")]
@@ -116,6 +138,8 @@ pub fn execute_plan_drag(
         drag_hold_ms: config.hold_ms,
         drag_duration_ms: config.duration_ms,
         drag_offset_cells_y: config.offset_cells_y,
+        drag_gain_x: config.gain_x,
+        drag_gain_y: config.gain_y,
     };
     let session = execute_plan_drag_with_debug(
         &dummy_profile,
@@ -166,7 +190,9 @@ pub fn execute_plan_drag_with_debug(
             mouse_cursor_position: CGPoint,
             mouse_button: u32,
         ) -> *const c_void;
+        fn CGEventSetIntegerValueField(event: *const c_void, field: u32, value: i64);
         fn CGEventPost(tap: u32, event: *const c_void);
+        fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
     }
 
     const K_CG_EVENT_SOURCE_STATE_HID: u32 = 1;
@@ -176,6 +202,9 @@ pub fn execute_plan_drag_with_debug(
     const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
     const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
     const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+    const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
     let session_id = now_millis();
     let total_planned_steps = if single_step_only {
@@ -189,7 +218,7 @@ pub fn execute_plan_drag_with_debug(
         return Err("無法建立 macOS 滑鼠事件來源，請確認「輔助使用」權限已開啟".to_string());
     }
 
-    let post_mouse = |event_type: u32, x: f64, y: f64| unsafe {
+    let post_mouse = |event_type: u32, x: f64, y: f64, dx: i64, dy: i64, click_state: i64| unsafe {
         let ev = CGEventCreateMouseEvent(
             source,
             event_type,
@@ -197,9 +226,21 @@ pub fn execute_plan_drag_with_debug(
             K_CG_MOUSE_BUTTON_LEFT,
         );
         if !ev.is_null() {
+            if click_state > 0 {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
+            }
+            if dx != 0 || dy != 0 {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
+            }
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev);
         }
+    };
+
+    let warp_and_move = |x: f64, y: f64| unsafe {
+        let _ = CGWarpMouseCursorPosition(CGPoint { x, y });
+        post_mouse(K_CG_EVENT_MOUSE_MOVED, x, y, 0, 0, 0);
     };
 
     let capturer = ScreenCapturer::new();
@@ -218,11 +259,11 @@ pub fn execute_plan_drag_with_debug(
         if config.pre_focus_click && !pre_focus_done {
             let fx = board_region.left as f64 + board_region.width as f64 * 0.5;
             let fy = (board_region.top as f64 - 8.0).max(4.0);
-            post_mouse(K_CG_EVENT_MOUSE_MOVED, fx, fy);
+            warp_and_move(fx, fy);
             let _ = sleep_interruptible(25, abort);
-            post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, fx, fy);
+            post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, fx, fy, 0, 0, 1);
             let _ = sleep_interruptible(25, abort);
-            post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, fx, fy);
+            post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, fx, fy, 0, 0, 1);
             let _ = sleep_interruptible(90, abort);
             pre_focus_done = true;
             did_focus_click = true;
@@ -239,45 +280,69 @@ pub fn execute_plan_drag_with_debug(
             None
         };
 
-        let ((sx, sy), (tx, ty)) =
-            compute_drag_points(board_region, tray_region, step, config.offset_cells_y);
+        let ((sx, sy), (tx, ty)) = compute_drag_points_with_gain(
+            board_region,
+            tray_region,
+            step,
+            config.offset_cells_y,
+            config.gain_x,
+            config.gain_y,
+        );
 
-        // 1. 移動到槽位中心並按下左鍵
+        // 1. 移動到槽位中心（同步系統游標位置）並按下左鍵
         let t_move_start = Instant::now();
-        post_mouse(K_CG_EVENT_MOUSE_MOVED, sx, sy);
-        if !sleep_interruptible(35, abort) {
+        warp_and_move(sx, sy);
+        if !sleep_interruptible(40, abort) {
             break;
         }
         let move_ms = t_move_start.elapsed().as_millis() as u64;
 
         let t_hold_start = Instant::now();
-        post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, sx, sy);
+        post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, sx, sy, 0, 0, 1);
 
-        // 2. 長壓等待方塊放大至與棋盤同比例
+        // 2. 長壓等待遊戲感應抓取
         if !sleep_interruptible(config.hold_ms.max(40), abort) {
-            post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, sx, sy);
+            post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, sx, sy, 0, 0, 1);
             break;
         }
         let down_hold_ms = t_hold_start.elapsed().as_millis() as u64;
 
-        // 3. 平滑拖曳至目標格位（採用 ease-out 曲線減緩末端抖動）
+        // 3. 起手微幅上移觸發 iOS 觸控拖曳，再以 smoothstep 平滑插值移動（帶累積整數 delta）
         let steps_n = config.drag_steps.clamp(8, 60);
         let step_ms = (config.duration_ms.max(80) / steps_n as u64).max(6);
         let mut last_x = sx;
         let mut last_y = sy;
+        let mut prev_ix = sx.round() as i64;
+        let mut prev_iy = sy.round() as i64;
         let mut aborted = false;
 
         let t_drag_start = Instant::now();
+        // 起手微移 -3px 觸發拖曳狀態
+        let nudge_y = sy - 3.0;
+        let nudge_iy = nudge_y.round() as i64;
+        let nudge_dy = nudge_iy - prev_iy;
+        post_mouse(K_CG_EVENT_LEFT_MOUSE_DRAGGED, sx, nudge_y, 0, nudge_dy, 1);
+        last_y = nudge_y;
+        prev_iy = nudge_iy;
+        let _ = sleep_interruptible(16, abort);
+
         for i in 1..=steps_n {
             if abort.load(Ordering::Relaxed) {
                 aborted = true;
                 break;
             }
             let t = i as f64 / steps_n as f64;
-            let ease = 1.0 - (1.0 - t) * (1.0 - t);
+            // smoothstep (3t^2 - 2t^3)：起步柔和避免瞬移斷訊、末端平穩對齊
+            let ease = t * t * (3.0 - 2.0 * t);
             last_x = sx + (tx - sx) * ease;
             last_y = sy + (ty - sy) * ease;
-            post_mouse(K_CG_EVENT_LEFT_MOUSE_DRAGGED, last_x, last_y);
+            let cur_ix = last_x.round() as i64;
+            let cur_iy = last_y.round() as i64;
+            let dx = cur_ix - prev_ix;
+            let dy = cur_iy - prev_iy;
+            post_mouse(K_CG_EVENT_LEFT_MOUSE_DRAGGED, last_x, last_y, dx, dy, 1);
+            prev_ix = cur_ix;
+            prev_iy = cur_iy;
             if !sleep_interruptible(step_ms, abort) {
                 aborted = true;
                 break;
@@ -286,7 +351,7 @@ pub fn execute_plan_drag_with_debug(
         let drag_ms = t_drag_start.elapsed().as_millis() as u64;
 
         if aborted {
-            post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, last_x, last_y);
+            post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, last_x, last_y, 0, 0, 1);
             step_records.push(DragStepDebugRecord {
                 step_index: idx,
                 slot_index: slot_idx,
@@ -319,7 +384,7 @@ pub fn execute_plan_drag_with_debug(
         // 4. 末端微停頓對齊後放開
         let t_settle_start = Instant::now();
         let _ = sleep_interruptible(config.settle_ms.clamp(20, 300), abort);
-        post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, tx, ty);
+        post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, tx, ty, 0, 0, 1);
         let settle_ms = t_settle_start.elapsed().as_millis() as u64;
         completed += 1;
 

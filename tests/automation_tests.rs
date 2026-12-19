@@ -3,9 +3,11 @@ use block_blast_assistant::automation::drag_debug::{
     DragSessionDebugRecord, DragStepDebugRecord,
 };
 use block_blast_assistant::automation::manual_trainer::{
-    compute_sample_from_release, pick_training_target, summarize_training_samples,
+    compute_sample_from_release, pick_training_target, summarize_training_samples, ManualDragSample,
 };
-use block_blast_assistant::automation::mouse_drag::{compute_drag_points, AutoDragConfig};
+use block_blast_assistant::automation::mouse_drag::{
+    compute_drag_points, compute_drag_points_with_gain, AutoDragConfig,
+};
 use block_blast_assistant::models::{BlockShape, BoardDetection, PlacementStep, Region};
 
 #[test]
@@ -152,11 +154,137 @@ fn test_manual_training_pick_measure_and_summarize() {
     sample3.hold_ms = 190;
     sample3.duration_ms = 290;
 
+    let linear_cfg = AutoDragConfig {
+        gain_x: 1.0,
+        gain_y: 1.0,
+        ..AutoDragConfig::default()
+    };
     let (calibrated, summary) =
-        summarize_training_samples(&[sample1, sample2, sample3], AutoDragConfig::default())
+        summarize_training_samples(&[sample1, sample2, sample3], linear_cfg)
             .expect("should summarize samples");
-    assert!((calibrated.offset_cells_y - (-1.9)).abs() < 1e-4);
+    assert!((calibrated.offset_cells_y - (-1.8)).abs() < 1e-4);
     assert_eq!(calibrated.hold_ms, 190);
     assert_eq!(calibrated.duration_ms, 290);
     assert!(summary.contains("3 次人工拖曳訓練"));
+}
+
+#[test]
+fn test_compute_drag_points_with_gain() {
+    // 模擬實際 Debug 報告的 iPhone 鏡像座標系
+    let board = Region::new(949, 231, 310, 313);
+    let tray = Region::new(953, 574, 297, 110);
+    let shape_1x4 = BlockShape::new("1x4_1", vec![(0, 0), (1, 0), (2, 0), (3, 0)]).with_slot(0, None);
+    let step = PlacementStep {
+        slot_index: 0,
+        shape: shape_1x4,
+        row: 4,
+        col: 7,
+        cleared_rows: vec![],
+        cleared_cols: vec![],
+        board_before: 0,
+        board_after: 0,
+    };
+
+    let ((sx, sy), (tx, ty)) =
+        compute_drag_points_with_gain(board, tray, &step, -2.0, 1.45, 1.45);
+    assert!((sx - 1002.5).abs() < 1e-6);
+    assert!((sy - 629.0).abs() < 1e-6);
+    // 應該有明顯往棋盤上方與右方移動，不會停留在槽位起點附近
+    assert!(tx > sx + 100.0);
+    assert!(ty < sy - 40.0);
+}
+
+#[test]
+fn test_manual_training_linear_regression_gain_and_offset() {
+    let cell_h = 40.0;
+    let true_gx = 1.45;
+    let true_gy = 1.50;
+    let true_off_cells = -2.1;
+    let lift_px = true_off_cells * cell_h;
+
+    let make_sample = |down: (f64, f64), up: (f64, f64)| -> ManualDragSample {
+        let bx = down.0 + true_gx * (up.0 - down.0);
+        let by = down.1 + lift_px + true_gy * (up.1 - down.1);
+        ManualDragSample {
+            slot_index: 0,
+            shape_name: "2x2".to_string(),
+            target_row: 2,
+            target_col: 3,
+            hold_ms: 180,
+            duration_ms: 260,
+            offset_cells_y: true_off_cells as f32,
+            used_actual_cells: true,
+            actual_block_center_x: bx,
+            actual_block_center_y: by,
+            cell_h,
+            down_pos: down,
+            up_pos: up,
+        }
+    };
+
+    let samples = vec![
+        make_sample((100.0, 620.0), (160.0, 480.0)),
+        make_sample((200.0, 620.0), (180.0, 390.0)),
+        make_sample((300.0, 620.0), (240.0, 520.0)),
+    ];
+
+    let (calibrated, _) = summarize_training_samples(&samples, AutoDragConfig::default())
+        .expect("should fit regression");
+    assert!((calibrated.gain_x - true_gx as f32).abs() < 0.05);
+    assert!((calibrated.gain_y - true_gy as f32).abs() < 0.05);
+    assert!((calibrated.offset_cells_y - true_off_cells as f32).abs() < 0.05);
+}
+
+#[test]
+fn test_suggest_config_unblocks_offset_too_low_without_delta() {
+    let cfg = AutoDragConfig {
+        offset_cells_y: -3.8,
+        ..AutoDragConfig::default()
+    };
+    let session = DragSessionDebugRecord {
+        session_id: 2,
+        os: "macos".to_string(),
+        arch: "aarch64".to_string(),
+        window_title: None,
+        relative_to_window: false,
+        board_region: Region::new(949, 231, 310, 313),
+        tray_region: Region::new(953, 574, 297, 110),
+        config: AutoDragConfigSnapshot::from_config(cfg, true),
+        completed_steps: 1,
+        total_planned_steps: 1,
+        error: None,
+        user_tag: DragOutcomeTag::OffsetTooLow,
+        user_note: String::new(),
+        steps: vec![DragStepDebugRecord {
+            step_index: 0,
+            slot_index: 0,
+            shape_name: "1x4_1".to_string(),
+            target_row: 4,
+            target_col: 7,
+            start_x: 1002.5,
+            start_y: 629.0,
+            target_x: 1239.6,
+            target_y: 614.4,
+            pre_focus_clicked: true,
+            move_ms: 43,
+            down_hold_ms: 443,
+            drag_ms: 950,
+            settle_ms: 111,
+            drag_steps: 24,
+            aborted: false,
+            pre_tray_slot_energy: Some(1.0),
+            post_tray_slot_energy: Some(1.0),
+            tray_emptied: Some(false),
+            pre_board_occupied: Some(40),
+            post_board_occupied: Some(40),
+            added_board_cells: vec![],
+            estimated_delta_row: None,
+            estimated_delta_col: None,
+        }],
+    };
+
+    let (next_cfg, reason) =
+        suggest_calibrated_config(&[session], cfg).expect("should suggest adjustment");
+    assert!(next_cfg.offset_cells_y > cfg.offset_cells_y);
+    assert!(reason.contains("放太低"));
 }

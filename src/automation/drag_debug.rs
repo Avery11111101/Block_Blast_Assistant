@@ -48,12 +48,20 @@ impl DragOutcomeTag {
     }
 }
 
+fn default_snapshot_gain() -> f32 {
+    1.0
+}
+
 /// `AutoDragConfig` 的可序列化快照。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoDragConfigSnapshot {
     pub hold_ms: u64,
     pub duration_ms: u64,
     pub offset_cells_y: f32,
+    #[serde(default = "default_snapshot_gain")]
+    pub gain_x: f32,
+    #[serde(default = "default_snapshot_gain")]
+    pub gain_y: f32,
     pub step_pause_ms: u64,
     pub pre_focus_click: bool,
     pub drag_steps: usize,
@@ -67,6 +75,8 @@ impl AutoDragConfigSnapshot {
             hold_ms: cfg.hold_ms,
             duration_ms: cfg.duration_ms,
             offset_cells_y: cfg.offset_cells_y,
+            gain_x: cfg.gain_x,
+            gain_y: cfg.gain_y,
             step_pause_ms: cfg.step_pause_ms,
             pre_focus_click: cfg.pre_focus_click,
             drag_steps: cfg.drag_steps,
@@ -321,10 +331,12 @@ pub fn format_human_readable_report(sessions: &[DragSessionDebugRecord]) -> Stri
             s.tray_region.height
         ));
         out.push_str(&format!(
-            "參數：hold={}ms, drag={}ms, offset_y={:.2}格, pause={}ms, pre_focus={}, steps={}, settle={}ms, single_step={}\n",
+            "參數：hold={}ms, drag={}ms, offset_y={:.2}格, gain=({:.2},{:.2}), pause={}ms, pre_focus={}, steps={}, settle={}ms, single_step={}\n",
             s.config.hold_ms,
             s.config.duration_ms,
             s.config.offset_cells_y,
+            s.config.gain_x,
+            s.config.gain_y,
             s.config.step_pause_ms,
             s.config.pre_focus_click,
             s.config.drag_steps,
@@ -443,6 +455,31 @@ pub fn suggest_calibrated_config(
                 mean_dr, next.offset_cells_y
             ));
         }
+    } else {
+        // 若近期未成功落子（estimated_delta_row 為 None），仍依據使用者人工標記微調避免鎖死
+        let recent_too_low = sessions
+            .iter()
+            .take(5)
+            .filter(|s| s.user_tag == DragOutcomeTag::OffsetTooLow)
+            .count();
+        let recent_too_high = sessions
+            .iter()
+            .take(5)
+            .filter(|s| s.user_tag == DragOutcomeTag::OffsetTooHigh)
+            .count();
+        if recent_too_low > recent_too_high && recent_too_low >= 1 {
+            next.offset_cells_y = (next.offset_cells_y + 0.4).clamp(-4.0, 1.5);
+            reasons.push(format!(
+                "近期 {recent_too_low} 次標記放太低（無落點偏差資料），將 offset_cells_y 上調至 {:.2}",
+                next.offset_cells_y
+            ));
+        } else if recent_too_high > recent_too_low && recent_too_high >= 1 {
+            next.offset_cells_y = (next.offset_cells_y - 0.4).clamp(-4.0, 1.5);
+            reasons.push(format!(
+                "近期 {recent_too_high} 次標記放太高（無落點偏差資料），將 offset_cells_y 下調至 {:.2}",
+                next.offset_cells_y
+            ));
+        }
     }
 
     // 2. 若近期多數標記為 MissedGrab，延長長壓放大時間並啟用預點擊喚醒視窗
@@ -464,8 +501,8 @@ pub fn suggest_calibrated_config(
         .filter(|s| s.user_tag == DragOutcomeTag::DroppedEarly)
         .count();
     if recent_dropped >= 2 {
-        next.duration_ms = (next.duration_ms + 60).clamp(120, 800);
-        next.settle_ms = (next.settle_ms + 30).clamp(40, 250);
+        next.duration_ms = (next.duration_ms + 40).clamp(120, 650);
+        next.settle_ms = (next.settle_ms + 20).clamp(40, 220);
         reasons.push(format!(
             "近期 {recent_dropped} 次半路掉落，延長拖曳 {}ms 與末端停頓 {}ms",
             next.duration_ms, next.settle_ms
