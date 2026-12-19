@@ -614,3 +614,129 @@ fn test_servo_step_delta_moves_toward_target_and_clamps_length() {
     assert!(is_tracking_jump_outlier(20.0, 100.0, 140.0, 100.0, 20.0, 20.0, 2.2));
     assert!(!is_tracking_jump_outlier(148.0, 104.0, 140.0, 100.0, 20.0, 20.0, 2.2));
 }
+
+#[test]
+fn test_bottom_right_anchor_selection_and_center_conversion() {
+    use block_blast_assistant::automation::hold_calibrator::block_center_from_anchor;
+    use block_blast_assistant::automation::visual_tracker::find_bottom_right_anchor;
+
+    let sq3 = BlockShape::new(
+        "3x3",
+        vec![
+            (0, 0), (0, 1), (0, 2),
+            (1, 0), (1, 1), (1, 2),
+            (2, 0), (2, 1), (2, 2),
+        ],
+    );
+    assert_eq!(find_bottom_right_anchor(&sq3), (2, 2));
+
+    let l_shape = BlockShape::new("L4", vec![(0, 0), (1, 0), (2, 0), (2, 1)]);
+    assert_eq!(find_bottom_right_anchor(&l_shape), (2, 1));
+
+    // cell_w=40, cell_h=40: 3x3 中心在 (200, 200) -> 最右下格 (2,2) 中心應在 (240, 240)
+    let (cx, cy) = block_center_from_anchor(240.0, 240.0, &sq3, 40.0, 40.0);
+    assert!((cx - 200.0).abs() < 1e-6);
+    assert!((cy - 200.0).abs() < 1e-6);
+}
+
+#[test]
+fn test_servo_timings_scale_with_move_speed() {
+    use block_blast_assistant::automation::visual_servo::compute_servo_timings;
+
+    let fast = compute_servo_timings(120);
+    let mid = compute_servo_timings(260);
+    let slow = compute_servo_timings(900);
+
+    assert!(fast.track_wait_ms < mid.track_wait_ms);
+    assert!(mid.track_wait_ms < slow.track_wait_ms);
+    assert!(mid.sub_step_ms < slow.sub_step_ms);
+    assert!(mid.timeout_ms < slow.timeout_ms);
+}
+
+#[test]
+fn test_fit_hold_anchor_samples_switches_to_absolute_mode() {
+    use block_blast_assistant::automation::hold_calibrator::{
+        fit_hold_anchor_samples, HoldAnchorSample, HoldAnchorStop,
+    };
+    use block_blast_assistant::models::DragMode;
+
+    let start_x = 300.0;
+    let start_y = 600.0;
+    let cell = 40.0;
+    let true_gx = 1.50;
+    let true_gy = 1.40;
+    let true_lift_px = -1.8 * cell;
+
+    let make = |stop: HoldAnchorStop, cur_x: f64, cur_y: f64, w: f64| HoldAnchorSample {
+        stop,
+        start_x,
+        start_y,
+        cursor_x: cur_x,
+        cursor_y: cur_y,
+        block_center_x: start_x + true_gx * (cur_x - start_x),
+        block_center_y: start_y + true_lift_px + true_gy * (cur_y - start_y),
+        anchor_x: start_x + true_gx * (cur_x - start_x) + cell,
+        anchor_y: start_y + true_lift_px + true_gy * (cur_y - start_y) + cell,
+        cell_w: cell,
+        cell_h: cell,
+        weight: w,
+    };
+
+    let samples = vec![
+        make(HoldAnchorStop::BottomRight, 340.0, 560.0, 2.0),
+        make(HoldAnchorStop::MoveUp, 340.0, 480.0, 0.9),
+        make(HoldAnchorStop::MoveUp, 340.0, 400.0, 2.0),
+        make(HoldAnchorStop::TopLeft, 200.0, 380.0, 2.0),
+    ];
+
+    let (cfg, summary) =
+        fit_hold_anchor_samples(&samples, AutoDragConfig::default()).expect("should fit");
+    assert_eq!(cfg.mode, DragMode::FastOpenLoop);
+    assert!((cfg.gain_x as f64 - true_gx).abs() < 0.05, "got {}", cfg.gain_x);
+    assert!((cfg.gain_y as f64 - true_gy).abs() < 0.05, "got {}", cfg.gain_y);
+    assert!((cfg.offset_cells_y - (-1.8)).abs() < 0.08, "got {}", cfg.offset_cells_y);
+    assert!(summary.contains("絕對位置直達"));
+}
+
+#[test]
+fn test_tracker_rejects_oversized_merged_preview_blob() {
+    use block_blast_assistant::automation::visual_tracker::track_dragged_block_with_prior;
+    use block_blast_assistant::models::ColorCalibration;
+    use block_blast_assistant::vision::img::BgrImage;
+
+    // 8x8 棋盤 160x160（每格 20px）
+    let size = 160usize;
+    let baseline = BgrImage::from_raw(size, size, vec![45u8; size * size * 3]);
+    let mut curr_data = vec![45u8; size * size * 3];
+
+    // 模擬錄影 f_08 的污染狀況：3x3 方塊與左側預覽黏合成 4 欄寬（1.33x，cols 4..8）
+    for y in 0..60 {
+        for x in 80..160 {
+            let idx = (y * size + x) * 3;
+            curr_data[idx] = 40;
+            curr_data[idx + 1] = 200;
+            curr_data[idx + 2] = 60;
+        }
+    }
+    let current = BgrImage::from_raw(size, size, curr_data);
+    let sq3 = BlockShape::new(
+        "3x3",
+        vec![
+            (0, 0), (0, 1), (0, 2),
+            (1, 0), (1, 1), (1, 2),
+            (2, 0), (2, 1), (2, 2),
+        ],
+    );
+
+    let tracked = track_dragged_block_with_prior(
+        &baseline,
+        &current,
+        &sq3,
+        &ColorCalibration::default(),
+        Some((120.0, 30.0)),
+    );
+    // 被 4 欄黏合的 blob 不應該以 blob_area_px > 0（1.33x 縮放）通過連通塊過濾
+    if let Some(st) = tracked {
+        assert_eq!(st.blob_area_px, 0, "oversized 1.33x blob should be rejected, got scale={}", st.detected_scale);
+    }
+}

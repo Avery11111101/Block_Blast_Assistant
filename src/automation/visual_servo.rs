@@ -99,6 +99,33 @@ pub fn compute_servo_step_delta(
     }
 }
 
+/// 依據使用者手動調整的移動速度（`duration_ms`，越大越慢）換算閉迴路各階段等待時間。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServoTimings {
+    pub sub_step_ms: u64,
+    pub probe_wait_ms: u64,
+    pub wiggle_wait_ms: u64,
+    pub track_wait_ms: u64,
+    pub timeout_ms: u64,
+}
+
+pub fn compute_servo_timings(duration_ms: u64) -> ServoTimings {
+    let clamped = duration_ms.clamp(100, 1500);
+    let scale = clamped as f64 / 260.0;
+    let sub_step_ms = (12.0 * scale).round().clamp(5.0, 60.0) as u64;
+    let track_wait_ms = (90.0 * scale).round().clamp(45.0, 320.0) as u64;
+    let probe_wait_ms = (80.0 * scale).round().clamp(40.0, 280.0) as u64;
+    let wiggle_wait_ms = (100.0 * scale).round().clamp(50.0, 340.0) as u64;
+    let timeout_ms = (8000 + clamped * 10).clamp(8000, 24000);
+    ServoTimings {
+        sub_step_ms,
+        probe_wait_ms,
+        wiggle_wait_ms,
+        track_wait_ms,
+        timeout_ms,
+    }
+}
+
 /// 判斷新追蹤到的方塊中心是否與預測位置差距過大（例如被整排消行預覽亮光誤導而瞬移）。
 pub fn is_tracking_jump_outlier(
     new_cx: f64,
@@ -407,8 +434,9 @@ pub fn execute_visual_servo_drag_step(
     let mut prev_iy = cur_y.round() as i64;
     let mut drag_steps = 0usize;
     let mut samples = Vec::new();
+    let timings = compute_servo_timings(config.duration_ms);
     let t_drag = Instant::now();
-    let timeout = Duration::from_secs(8);
+    let timeout = Duration::from_millis(timings.timeout_ms);
 
     let drag_to = |nx: f64,
                    ny: f64,
@@ -431,7 +459,7 @@ pub fn execute_visual_servo_drag_step(
             *prev_ix = ix;
             *prev_iy = iy;
             *drag_steps += 1;
-            thread::sleep(Duration::from_millis(8));
+            thread::sleep(Duration::from_millis(timings.sub_step_ms));
         }
         *cur_x = clamped_x;
         *cur_y = clamped_y;
@@ -453,7 +481,7 @@ pub fn execute_visual_servo_drag_step(
             &mut prev_iy,
             &mut drag_steps,
         );
-        if !sleep_chk(45) {
+        if !sleep_chk(timings.probe_wait_ms) {
             break;
         }
         if let Ok(curr_b) = capturer.capture_region(board_region) {
@@ -535,7 +563,7 @@ pub fn execute_visual_servo_drag_step(
             &mut prev_iy,
             &mut drag_steps,
         );
-        if !sleep_chk(55) {
+        if !sleep_chk(timings.wiggle_wait_ms) {
             break;
         }
         let pred_local = (
@@ -682,7 +710,7 @@ pub fn execute_visual_servo_drag_step(
                 boundary_stuck_streak = 0;
             }
 
-            if !sleep_chk(50) {
+            if !sleep_chk(timings.track_wait_ms) {
                 break;
             }
         }

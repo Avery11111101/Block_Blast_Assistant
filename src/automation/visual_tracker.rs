@@ -40,6 +40,32 @@ impl TrackedBlockState {
             board_region.top as f64 + self.center_y_px,
         )
     }
+
+    /// 依已辨識形狀的最右下角突出格，換算該格中心在螢幕上的絕對座標。
+    pub fn bottom_right_anchor_screen_pos(
+        &self,
+        shape: &BlockShape,
+        board_region: Region,
+    ) -> (f64, f64) {
+        let cell_w = board_region.width.max(1) as f64 / 8.0;
+        let cell_h = board_region.height.max(1) as f64 / 8.0;
+        let (ar, ac) = find_bottom_right_anchor(shape);
+        (
+            board_region.left as f64 + (self.col_f + ac as f64 + 0.5) * cell_w,
+            board_region.top as f64 + (self.row_f + ar as f64 + 0.5) * cell_h,
+        )
+    }
+}
+
+/// 找出方塊形狀中「最突出右下角」的那一顆格子 `(row, col)`。
+/// 優先最大化 `row + col`，平手時優先較右（`col` 較大），再優先較下（`row` 較大）。
+pub fn find_bottom_right_anchor(shape: &BlockShape) -> (i32, i32) {
+    shape
+        .cells
+        .iter()
+        .copied()
+        .max_by_key(|&(r, c)| (r + c, c, r))
+        .unwrap_or((0, 0))
 }
 
 /// 閉迴路過程中收集的單筆游標-方塊對應樣本。
@@ -115,8 +141,8 @@ pub fn track_dragged_block_with_prior(
 
     let one_cell_area = cell_w * cell_h;
     let expected_area = (shape.size().max(1) as f64) * one_cell_area;
-    let min_area = (expected_area * 0.40).max(one_cell_area * 0.35).max(12.0) as usize;
-    let max_area = (expected_area * 2.8).max(one_cell_area * 3.0) as usize;
+    let min_area = (expected_area * 0.45).max(one_cell_area * 0.45).max(12.0) as usize;
+    let max_area = (expected_area * 1.65).max(one_cell_area * 1.8) as usize;
 
     // (score, cx, cy, area, min_x, min_y, max_x, max_y)
     let mut best_blob: Option<(f64, f64, f64, usize, usize, usize, usize, usize)> = None;
@@ -155,8 +181,8 @@ pub fn track_dragged_block_with_prior(
         let bh_cells = (max_y - min_y + 1) as f64 / cell_h;
         let scale_w = bw_cells / shape_w;
         let scale_h = bh_cells / shape_h;
-        // 拒絕明顯不是目標形狀的碎片（例如錄影中誤抓的 0.51x 小區塊）或拉長黏合塊
-        if !(0.65..=1.55).contains(&scale_w) || !(0.65..=1.55).contains(&scale_h) {
+        // 拒絕明顯不是目標形狀的碎片（例如 0.51x 小區塊）或被消行預覽黏合的寬塊（例如 1.24x）
+        if !(0.78..=1.22).contains(&scale_w) || !(0.78..=1.22).contains(&scale_h) {
             continue;
         }
 
@@ -256,8 +282,8 @@ pub fn track_dragged_block_with_prior(
         };
 
     // 依據實測縮放倍率修正網格左上角估測
-    let effective_w = shape_w * detected_scale.clamp(0.85, 1.15);
-    let effective_h = shape_h * detected_scale.clamp(0.85, 1.15);
+    let effective_w = shape_w * detected_scale.clamp(0.90, 1.10);
+    let effective_h = shape_h * detected_scale.clamp(0.90, 1.10);
     let row_f = (final_cy / cell_h) - effective_h * 0.5;
     let col_f = (final_cx / cell_w) - effective_w * 0.5;
 

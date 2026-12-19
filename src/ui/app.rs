@@ -12,6 +12,7 @@ use crate::automation::drag_debug::{
     append_drag_session, export_human_readable_report, format_human_readable_report,
     load_recent_drag_sessions, update_session_tag, DragSessionDebugRecord,
 };
+use crate::automation::hold_calibrator::{spawn_hold_anchor_calibration, HoldCalibEvent};
 use crate::automation::manual_trainer::{
     pick_training_target, spawn_manual_drag_watcher, summarize_training_samples, ManualDragSample,
     ManualTrainEvent, ManualTrainingTarget,
@@ -37,7 +38,7 @@ use crate::models::{
 use crate::solver::search::BlockBlastSolver;
 use crate::ui::board_canvas::draw_board_canvas;
 use crate::ui::drag_debug_panel::{
-    draw_drag_debug_panel, DragDebugAction, ManualTrainingView, VisualCalibView,
+    draw_drag_debug_panel, DragDebugAction, HoldCalibView, ManualTrainingView, VisualCalibView,
 };
 use crate::ui::fonts::configure_chinese_fonts;
 use crate::ui::hotkey_listener::{start_hotkey_listener, HotkeyEvent};
@@ -90,6 +91,8 @@ enum UiMessage {
     ManualTrainEvent(ManualTrainEvent),
     #[allow(dead_code)]
     VisualCalibEvent(VisualCalibEvent),
+    #[allow(dead_code)]
+    HoldCalibEvent(HoldCalibEvent),
 }
 
 /// 8×8 方塊消除獨立輔助視窗應用程式。
@@ -131,6 +134,14 @@ pub struct AssistantApp {
     visual_calib_phase: Option<String>,
     #[allow(dead_code)]
     visual_calib_cancel: Arc<AtomicBool>,
+    hold_calib_active: bool,
+    hold_calib_stop_index: usize,
+    hold_calib_shape_name: Option<String>,
+    hold_calib_anchor_cell: Option<(i32, i32)>,
+    hold_calib_samples_count: usize,
+    hold_calib_progress: f32,
+    hold_calib_message: Option<String>,
+    hold_calib_cancel: Arc<AtomicBool>,
     live_track: Option<VisualTrackOverlay>,
     #[allow(dead_code)]
     manual_training_active: bool,
@@ -290,6 +301,14 @@ impl AssistantApp {
             visual_calib_target: None,
             visual_calib_phase: None,
             visual_calib_cancel: Arc::new(AtomicBool::new(false)),
+            hold_calib_active: false,
+            hold_calib_stop_index: 0,
+            hold_calib_shape_name: None,
+            hold_calib_anchor_cell: None,
+            hold_calib_samples_count: 0,
+            hold_calib_progress: 0.0,
+            hold_calib_message: None,
+            hold_calib_cancel: Arc::new(AtomicBool::new(false)),
             live_track: None,
             manual_training_active: false,
             manual_training_target_count: 3,
@@ -702,6 +721,79 @@ impl AssistantApp {
         self.status_text = msg.to_string();
     }
 
+    fn start_hold_calibration(&mut self, ctx: &egui::Context) {
+        let Some(profile_clone) = self.profile.clone() else {
+            self.status_text = "請先完成「框選校準」後再進行按住不放校正".to_string();
+            return;
+        };
+        if self.manual_training_active {
+            self.cancel_manual_training("已切換為按住不放校正");
+        }
+        if self.visual_calib_active {
+            self.cancel_visual_calibration("已切換為按住不放校正");
+        }
+        self.auto_play_abort.store(true, Ordering::Relaxed);
+        self.hold_calib_cancel = Arc::new(AtomicBool::new(false));
+        self.hold_calib_active = true;
+        self.hold_calib_stop_index = 0;
+        self.hold_calib_shape_name = None;
+        self.hold_calib_anchor_cell = None;
+        self.hold_calib_samples_count = 0;
+        self.hold_calib_progress = 0.0;
+        self.hold_calib_message = Some("請在下方槽位按住任一方塊（全程不要放開）".to_string());
+        self.status_text = "⚓ 已啟動按住不放校正：請先在下方槽位按住任一方塊".to_string();
+
+        let capturer = ScreenCapturer::new();
+        let (board_region, tray_region) = capturer.resolve_regions(&profile_clone);
+        let base_config = AutoDragConfig {
+            hold_ms: self.drag_hold_ms,
+            duration_ms: self.drag_duration_ms,
+            offset_cells_y: self.drag_offset_cells_y,
+            gain_x: self.drag_gain_x,
+            gain_y: self.drag_gain_y,
+            pre_focus_click: self.drag_pre_focus_click,
+            mode: self.drag_mode,
+            ..AutoDragConfig::default()
+        };
+        let tray_shapes = self.tray_shapes.clone();
+        let cancel = Arc::clone(&self.hold_calib_cancel);
+        let (ev_tx, ev_rx) = mpsc::channel();
+        spawn_hold_anchor_calibration(
+            profile_clone,
+            board_region,
+            tray_region,
+            tray_shapes,
+            base_config,
+            cancel,
+            ev_tx,
+        );
+
+        let ui_tx = self.ui_tx.clone();
+        let repaint_ctx = ctx.clone();
+        thread::spawn(move || {
+            while let Ok(ev) = ev_rx.recv() {
+                let done = matches!(
+                    ev,
+                    HoldCalibEvent::Completed { .. } | HoldCalibEvent::Failed { .. }
+                );
+                let _ = ui_tx.send(UiMessage::HoldCalibEvent(ev));
+                repaint_ctx.request_repaint();
+                if done {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn cancel_hold_calibration(&mut self, msg: &str) {
+        self.hold_calib_cancel.store(true, Ordering::Release);
+        self.hold_calib_active = false;
+        self.hold_calib_progress = 0.0;
+        self.hold_calib_message = None;
+        self.live_track = None;
+        self.status_text = msg.to_string();
+    }
+
     fn recompute_from_current_state(&mut self) {
         let det = self
             .detection
@@ -741,7 +833,14 @@ impl AssistantApp {
                 HotkeyEvent::EmergencyStop => {
                     self.auto_play_abort.store(true, Ordering::Relaxed);
                     self.visual_calib_cancel.store(true, Ordering::Relaxed);
-                    if self.visual_calib_active {
+                    self.hold_calib_cancel.store(true, Ordering::Relaxed);
+                    if self.hold_calib_active {
+                        self.hold_calib_active = false;
+                        self.hold_calib_progress = 0.0;
+                        self.hold_calib_message = None;
+                        self.live_track = None;
+                        self.status_text = "⛔ 已透過 Esc 取消按住不放校正".to_string();
+                    } else if self.visual_calib_active {
                         self.visual_calib_active = false;
                         self.visual_calib_target = None;
                         self.visual_calib_phase = None;
@@ -882,6 +981,67 @@ impl AssistantApp {
                         self.visual_calib_phase = None;
                         self.live_track = None;
                         self.status_text = format!("⚠️ 視覺自動校正未完成：{reason}");
+                    }
+                },
+                UiMessage::HoldCalibEvent(ev) => match ev {
+                    HoldCalibEvent::StatusUpdate {
+                        stop,
+                        slot_index: _,
+                        shape_name,
+                        anchor_cell,
+                        samples_count,
+                        hold_progress,
+                        message,
+                    } => {
+                        if self.hold_calib_active {
+                            self.hold_calib_stop_index = stop.index();
+                            if shape_name.is_some() {
+                                self.hold_calib_shape_name = shape_name;
+                            }
+                            if anchor_cell.is_some() {
+                                self.hold_calib_anchor_cell = anchor_cell;
+                            }
+                            self.hold_calib_samples_count = samples_count;
+                            self.hold_calib_progress = hold_progress;
+                            self.hold_calib_message = Some(message.clone());
+                            self.status_text = message;
+                        }
+                    }
+                    HoldCalibEvent::TrackUpdate(ov) => {
+                        if self.hold_calib_active {
+                            self.live_track = Some(ov);
+                        }
+                    }
+                    HoldCalibEvent::Completed {
+                        config,
+                        samples_count: _,
+                        summary,
+                    } => {
+                        self.hold_calib_active = false;
+                        self.hold_calib_progress = 1.0;
+                        self.hold_calib_message = None;
+                        self.live_track = None;
+                        self.drag_gain_x = config.gain_x;
+                        self.drag_gain_y = config.gain_y;
+                        self.drag_offset_cells_y = config.offset_cells_y;
+                        self.drag_mode = config.mode;
+                        if let Some(ref mut p) = self.profile {
+                            p.drag_gain_x = config.gain_x;
+                            p.drag_gain_y = config.gain_y;
+                            p.drag_offset_cells_y = config.offset_cells_y;
+                            p.drag_mode = config.mode;
+                            self.pending_profile_save_at =
+                                Some(Instant::now() + Duration::from_millis(120));
+                        }
+                        self.status_text = format!("🎉 {summary}");
+                        self.trigger_manual_capture(ctx);
+                    }
+                    HoldCalibEvent::Failed { reason } => {
+                        self.hold_calib_active = false;
+                        self.hold_calib_progress = 0.0;
+                        self.hold_calib_message = None;
+                        self.live_track = None;
+                        self.status_text = format!("⚠️ 按住不放校正未完成：{reason}");
                     }
                 },
                 UiMessage::TrackOverlay(ov) => {
@@ -1397,6 +1557,31 @@ impl eframe::App for AssistantApp {
 
                             ui.horizontal(|ui| {
                                 ui.label(
+                                    egui::RichText::new("移動速度：")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                )
+                                .on_hover_text("數值越大移動越慢、每幀等待越久（利於 iPhone 鏡像畫面穩定與視覺追蹤辨識）");
+                                let mut dur_f = self.drag_duration_ms as f32;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut dur_f, 120.0..=1200.0)
+                                            .step_by(20.0)
+                                            .suffix("ms (慢→準)"),
+                                    )
+                                    .changed()
+                                {
+                                    self.drag_duration_ms = dur_f.round() as u64;
+                                    if let Some(ref mut p) = self.profile {
+                                        p.drag_duration_ms = self.drag_duration_ms;
+                                        self.pending_profile_save_at =
+                                            Some(Instant::now() + Duration::from_millis(400));
+                                    }
+                                }
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label(
                                     egui::RichText::new("拖曳偏移：")
                                         .size(11.5)
                                         .color(TEXT_MUTED),
@@ -1484,6 +1669,16 @@ impl eframe::App for AssistantApp {
                                 &self.drag_sessions,
                                 cur_cfg,
                                 self.last_export_path.as_deref(),
+                                HoldCalibView {
+                                    active: self.hold_calib_active,
+                                    stop_index: self.hold_calib_stop_index,
+                                    total_stops: 3,
+                                    shape_name: self.hold_calib_shape_name.as_deref(),
+                                    anchor_cell: self.hold_calib_anchor_cell,
+                                    samples_count: self.hold_calib_samples_count,
+                                    hold_progress: self.hold_calib_progress,
+                                    message: self.hold_calib_message.as_deref(),
+                                },
                                 VisualCalibView {
                                     active: self.visual_calib_active,
                                     completed: self.visual_calib_completed,
@@ -1500,6 +1695,12 @@ impl eframe::App for AssistantApp {
                                 },
                             ) {
                                 DragDebugAction::None => {}
+                                DragDebugAction::StartHoldCalibration => {
+                                    self.start_hold_calibration(ctx);
+                                }
+                                DragDebugAction::CancelHoldCalibration => {
+                                    self.cancel_hold_calibration("已取消按住不放校正");
+                                }
                                 DragDebugAction::StartVisualCalibration => {
                                     self.start_visual_calibration(ctx);
                                 }
