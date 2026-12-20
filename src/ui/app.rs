@@ -38,7 +38,10 @@ use crate::models::{
 use crate::solver::search::BlockBlastSolver;
 use crate::ui::board_canvas::draw_board_canvas;
 use crate::ui::drag_debug_panel::{
-    draw_drag_debug_panel, DragDebugAction, HoldCalibView, ManualTrainingView, VisualCalibView,
+    DragDebugAction, HoldCalibView, ManualTrainingView, VisualCalibView,
+};
+use crate::ui::settings_window::{
+    show_settings_viewport, SettingsAction, SettingsSnapshot, SettingsState, SettingsTab,
 };
 use crate::ui::fonts::configure_chinese_fonts;
 use crate::ui::hotkey_listener::{start_hotkey_listener, HotkeyEvent};
@@ -174,6 +177,10 @@ pub struct AssistantApp {
     mac_topmost_synced: bool,
     editor: Option<ShapeEditorState>,
     pending_profile_save_at: Option<Instant>,
+    settings_open: bool,
+    settings_tab: SettingsTab,
+    pending_first_time_auto_calib: bool,
+    calib_feedback_banner: Option<String>,
 
     // 背景執行緒通訊
     shared: Arc<Mutex<SharedRuntime>>,
@@ -198,6 +205,7 @@ impl AssistantApp {
         cc.egui_ctx.set_visuals(visuals);
 
         let profile = load_profile(None);
+        let pending_first_time_auto_calib = profile.is_none();
         let detect_hz = profile.as_ref().map_or(5.0, |p| p.detect_hz);
         let auto_interval_sec = (1.0 / detect_hz.max(0.5)).clamp(0.1, 2.0);
         let recalc_interval_sec = profile
@@ -334,6 +342,10 @@ impl AssistantApp {
             mac_topmost_synced: false,
             editor: None,
             pending_profile_save_at: None,
+            settings_open: false,
+            settings_tab: SettingsTab::Calibration,
+            pending_first_time_auto_calib,
+            calib_feedback_banner: None,
             shared,
             busy,
             auto_play_running,
@@ -862,11 +874,26 @@ impl AssistantApp {
                     plan,
                 } => {
                     let has_plan = plan.as_ref().is_some_and(|p| !p.steps.is_empty());
+                    let has_tray_blocks = tray_shapes
+                        .iter()
+                        .any(|s| s.as_ref().is_some_and(|x| x.size() > 0));
                     self.detection = Some(detection);
                     self.tray_shapes = tray_shapes;
                     self.plan = plan;
                     self.update_status_from_plan();
-                    if self.manual_training_active && self.manual_training_target.is_none() {
+                    if self.pending_first_time_auto_calib
+                        && has_tray_blocks
+                        && self.profile.is_some()
+                        && !self.manual_training_active
+                        && !self.visual_calib_active
+                        && !self.hold_calib_active
+                        && !self.auto_play_running.load(Ordering::Acquire)
+                    {
+                        self.pending_first_time_auto_calib = false;
+                        self.status_text =
+                            "🤖 首次使用已自動開啟「視覺自動校正」…".to_string();
+                        self.start_visual_calibration(ctx);
+                    } else if self.manual_training_active && self.manual_training_target.is_none() {
                         self.arm_next_manual_training_step(ctx);
                     } else if self.auto_play_enabled
                         && has_plan
@@ -973,6 +1000,10 @@ impl AssistantApp {
                                 Some(Instant::now() + Duration::from_millis(120));
                         }
                         self.status_text = format!("🎉 視覺自動校正完成！{summary}");
+                        self.calib_feedback_banner = Some(
+                            "自動校準完成！若認為效果不好，可至「設定」改用其他校準方式。"
+                                .to_string(),
+                        );
                         self.trigger_manual_capture(ctx);
                     }
                     VisualCalibEvent::Failed { reason } => {
@@ -981,6 +1012,9 @@ impl AssistantApp {
                         self.visual_calib_phase = None;
                         self.live_track = None;
                         self.status_text = format!("⚠️ 視覺自動校正未完成：{reason}");
+                        self.calib_feedback_banner = Some(
+                            "自動校準未完成，可至「設定」嘗試其他校準方式。".to_string(),
+                        );
                     }
                 },
                 UiMessage::HoldCalibEvent(ev) => match ev {
@@ -1296,17 +1330,18 @@ impl eframe::App for AssistantApp {
                     return;
                 }
 
-                // 1. 頂部控制面板
+                // 1. 極簡頂部控制面板
                 egui::Frame::none()
                     .fill(BG_PANEL)
                     .rounding(Rounding::same(6.0))
                     .inner_margin(egui::Margin::same(8.0))
                     .show(ui, |ui| {
-                        // Row 1: 綁定視窗與置頂
+                        // Row 1: 綁定視窗 + 置頂 / 教學 / 設定
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("綁定視窗：").size(12.0).color(TEXT_MUTED));
+                            ui.label(egui::RichText::new("視窗").size(12.0).color(TEXT_MUTED))
+                                .on_hover_text("選擇要追蹤與操作的遊戲或鏡像視窗");
                             egui::ComboBox::from_id_salt("window_selector")
-                                .width(195.0)
+                                .width(165.0)
                                 .selected_text(&self.selected_window)
                                 .show_ui(ui, |ui| {
                                     for title in &self.window_titles {
@@ -1323,7 +1358,46 @@ impl eframe::App for AssistantApp {
                             }
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.checkbox(&mut self.topmost, "置頂").changed() {
+                                let settings_btn = egui::Button::new(
+                                    egui::RichText::new("⚙")
+                                        .size(13.5)
+                                        .color(if self.settings_open {
+                                            Color32::WHITE
+                                        } else {
+                                            TEXT_MUTED
+                                        }),
+                                )
+                                .fill(if self.settings_open {
+                                    Color32::from_rgb(2, 132, 199)
+                                } else {
+                                    Color32::from_rgb(51, 65, 85)
+                                });
+                                if ui
+                                    .add(settings_btn)
+                                    .on_hover_text("開啟 / 關閉「設定與校準」視窗")
+                                    .clicked()
+                                {
+                                    self.settings_open = !self.settings_open;
+                                }
+
+                                let help_btn = egui::Button::new(
+                                    egui::RichText::new("?").size(13.0).strong().color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(51, 65, 85));
+                                if ui
+                                    .add(help_btn)
+                                    .on_hover_text("開啟使用教學")
+                                    .clicked()
+                                {
+                                    self.settings_open = true;
+                                    self.settings_tab = SettingsTab::Tutorial;
+                                }
+
+                                if ui
+                                    .checkbox(&mut self.topmost, "置頂")
+                                    .on_hover_text("將輔助視窗保持在最上層")
+                                    .changed()
+                                {
                                     let level = if self.topmost {
                                         egui::WindowLevel::AlwaysOnTop
                                     } else {
@@ -1338,25 +1412,33 @@ impl eframe::App for AssistantApp {
 
                         ui.add_space(6.0);
 
-                        // Row 2: 框選校準 / 立即計算 / 自動追蹤
+                        // Row 2: 框選區域 / 立即計算 / 自動追蹤
                         ui.horizontal(|ui| {
                             let cal_btn = egui::Button::new(
-                                egui::RichText::new("📐 框選校準")
+                                egui::RichText::new("📐 框選區域")
                                     .strong()
                                     .color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(2, 132, 199));
-                            if ui.add_enabled(!self.calibrating, cal_btn).clicked() {
+                            if ui
+                                .add_enabled(!self.calibrating, cal_btn)
+                                .on_hover_text("依序框選「8×8 棋盤」與「下方三塊區域」")
+                                .clicked()
+                            {
                                 self.start_calibration(ctx);
                             }
 
                             let solve_btn = egui::Button::new(
-                                egui::RichText::new("🔍 立即計算 (F8)")
+                                egui::RichText::new("🔍 計算 (F8)")
                                     .strong()
                                     .color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(22, 163, 74));
-                            if ui.add_enabled(!self.calibrating, solve_btn).clicked() {
+                            if ui
+                                .add_enabled(!self.calibrating, solve_btn)
+                                .on_hover_text("立即擷取畫面並計算最佳放置順序")
+                                .clicked()
+                            {
                                 self.trigger_manual_capture(ctx);
                             }
 
@@ -1367,7 +1449,8 @@ impl eframe::App for AssistantApp {
                                     egui::RichText::new("自動追蹤 (F9)")
                                         .strong()
                                         .color(Color32::from_rgb(56, 189, 248)),
-                                );
+                                )
+                                .on_hover_text("畫面穩定後自動重新辨識並計算");
                                 if self.auto_enabled != prev {
                                     self.sync_shared(true);
                                     self.status_text = if self.auto_enabled {
@@ -1381,412 +1464,175 @@ impl eframe::App for AssistantApp {
 
                         ui.add_space(6.0);
 
-                        // Row 3: 自動追蹤秒數滑桿 (0.10 ~ 2.00 秒)
+                        // Row 3: 自動拖曳開關 / 執行或停止
+                        let is_dragging = self.auto_play_running.load(Ordering::Acquire);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("自動追蹤：").size(12.0).color(TEXT_MUTED));
-                            let slider = egui::Slider::new(&mut self.auto_interval_sec, 0.1..=2.0)
-                                .step_by(0.05)
-                                .show_value(false);
-                            if ui.add(slider).changed() {
-                                self.auto_interval_sec = self.auto_interval_sec.clamp(0.1, 2.0);
-                                self.detect_hz = (1.0 / self.auto_interval_sec).clamp(0.5, 10.0);
-                                if let Some(ref mut p) = self.profile {
-                                    p.detect_hz = self.detect_hz;
-                                    self.pending_profile_save_at =
-                                        Some(Instant::now() + Duration::from_millis(400));
-                                }
-                                self.sync_shared(false);
-                            }
+                            ui.checkbox(
+                                &mut self.auto_play_enabled,
+                                egui::RichText::new("🤖 自動拖曳")
+                                    .strong()
+                                    .color(Color32::from_rgb(250, 204, 21)),
+                            )
+                            .on_hover_text("計算完成後自動將方塊拖曳至目標位置（詳細模式與參數請至右上角 ⚙ 設定）");
+
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("{:.2} 秒", self.auto_interval_sec))
-                                        .strong()
-                                        .color(Color32::from_rgb(56, 189, 248)),
-                                );
+                                if is_dragging {
+                                    let stop_btn = egui::Button::new(
+                                        egui::RichText::new("⛔ 停止 (Esc)")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(220, 38, 38));
+                                    if ui
+                                        .add(stop_btn)
+                                        .on_hover_text("立即中止目前自動拖曳")
+                                        .clicked()
+                                    {
+                                        self.auto_play_abort.store(true, Ordering::Relaxed);
+                                        self.auto_play_enabled = false;
+                                    }
+                                } else {
+                                    let drag_btn = egui::Button::new(
+                                        egui::RichText::new("▶ 執行本輪")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(14, 116, 144));
+                                    if ui
+                                        .add_enabled(self.plan.is_some(), drag_btn)
+                                        .on_hover_text("依目前規劃結果執行本回合 3 步拖曳")
+                                        .clicked()
+                                    {
+                                        self.trigger_auto_drag(ctx, false);
+                                    }
+                                }
                             });
                         });
+                    });
 
-                        ui.add_space(4.0);
-
-                        // Row 4: 定期重新計算秒數滑桿 (0.0 ~ 15.0 秒，預設 3.0 秒)
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("定期重算：")
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
-                            );
-                            let slider = egui::Slider::new(&mut self.recalc_interval_sec, 0.0..=15.0)
-                                .step_by(0.5)
-                                .show_value(false);
-                            if ui.add(slider).changed() {
-                                self.recalc_interval_sec =
-                                    self.recalc_interval_sec.clamp(0.0, 15.0);
-                                if let Some(ref mut p) = self.profile {
-                                    p.recalc_interval_sec = self.recalc_interval_sec;
-                                    self.pending_profile_save_at =
-                                        Some(Instant::now() + Duration::from_millis(400));
-                                }
-                                self.sync_shared(false);
-                            }
-                            let label_text = if self.recalc_interval_sec <= 0.0 {
-                                "關閉".to_string()
-                            } else {
-                                format!("{:.1} 秒", self.recalc_interval_sec)
-                            };
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    egui::RichText::new(label_text)
-                                        .strong()
-                                        .color(Color32::from_rgb(74, 222, 128)),
-                                );
-                            });
-                        });
-
-                        {
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-
-                            // 自動拖曳控制列（macOS / Windows 共用）
-                            let is_dragging = self.auto_play_running.load(Ordering::Acquire);
+                // 動態精簡提示列：首次未框選區域 / 校準進行中 / 校準後回饋提示
+                if self.profile.is_none() {
+                    ui.add_space(4.0);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(30, 58, 138))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                        .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.checkbox(
-                                    &mut self.auto_play_enabled,
-                                    egui::RichText::new("🤖 iPhone鏡像自動拖曳")
-                                        .strong()
-                                        .color(Color32::from_rgb(250, 204, 21)),
+                                ui.label(
+                                    egui::RichText::new("📐 請先框選「8×8 棋盤」與「下方三塊」區域")
+                                        .size(11.5)
+                                        .color(Color32::WHITE),
                                 );
-
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if is_dragging {
-                                            let stop_btn = egui::Button::new(
-                                                egui::RichText::new("⛔ 停止 (Esc)")
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(Color32::from_rgb(220, 38, 38));
-                                            if ui.add(stop_btn).clicked() {
-                                                self.auto_play_abort.store(true, Ordering::Relaxed);
-                                                self.auto_play_enabled = false;
-                                            }
-                                        } else {
-                                            let drag_btn = egui::Button::new(
-                                                egui::RichText::new("▶ 執行本輪")
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(Color32::from_rgb(14, 116, 144));
-                                            if ui
-                                                .add_enabled(self.plan.is_some(), drag_btn)
-                                                .clicked()
-                                            {
-                                                self.trigger_auto_drag(ctx, false);
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new("立即框選")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(Color32::from_rgb(2, 132, 199));
+                                        if ui.add_enabled(!self.calibrating, btn).clicked() {
+                                            self.start_calibration(ctx);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                } else if self.visual_calib_active
+                    || self.hold_calib_active
+                    || self.manual_training_active
+                {
+                    ui.add_space(4.0);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(17, 94, 89))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let label = if self.visual_calib_active {
+                                    format!(
+                                        "🤖 視覺自動校正中 ({}/{})",
+                                        self.visual_calib_completed, self.visual_calib_total
+                                    )
+                                } else if self.hold_calib_active {
+                                    format!(
+                                        "⚓ 按住不放校正中 ({}/3)",
+                                        self.hold_calib_stop_index
+                                    )
+                                } else {
+                                    format!(
+                                        "🎓 人工拖曳訓練中 ({}/{})",
+                                        self.manual_training_samples.len(),
+                                        self.manual_training_target_count
+                                    )
+                                };
+                                ui.label(
+                                    egui::RichText::new(label)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let stop_btn = egui::Button::new(
+                                            egui::RichText::new("停止 (Esc)")
+                                                .size(11.0)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(Color32::from_rgb(220, 38, 38));
+                                        if ui.add(stop_btn).clicked() {
+                                            if self.visual_calib_active {
+                                                self.cancel_visual_calibration("已取消視覺自動校正");
+                                            } else if self.hold_calib_active {
+                                                self.cancel_hold_calibration("已取消按住不放校正");
+                                            } else {
+                                                self.cancel_manual_training("已取消人工拖曳訓練");
                                             }
                                         }
                                     },
                                 );
                             });
-
-                            // 直接於主控制列顯示拖曳模式切換（免進 Debug 區即可看見與切換）
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    egui::RichText::new("模式：")
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
-                                );
-                                let prev_mode = self.drag_mode;
-                                if ui
-                                    .selectable_label(
-                                        self.drag_mode == DragMode::VisualClosedLoop,
-                                        egui::RichText::new(DragMode::VisualClosedLoop.label())
-                                            .size(11.5),
-                                    )
-                                    .on_hover_text(
-                                        "抓起方塊後即時辨識大小與棋盤位置，用相對位移對齊目標格放下，並邊放邊自動微調參數",
-                                    )
-                                    .clicked()
-                                {
-                                    self.drag_mode = DragMode::VisualClosedLoop;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        self.drag_mode == DragMode::FastOpenLoop,
-                                        egui::RichText::new(DragMode::FastOpenLoop.label())
-                                            .size(11.5),
-                                    )
-                                    .on_hover_text("直接依校準後的倍率與偏移一次拖曳完成")
-                                    .clicked()
-                                {
-                                    self.drag_mode = DragMode::FastOpenLoop;
-                                }
-                                if self.drag_mode != prev_mode {
-                                    if let Some(ref mut p) = self.profile {
-                                        p.drag_mode = self.drag_mode;
-                                        let _ = save_profile(p, None);
-                                    }
-                                    self.status_text =
-                                        format!("已切換拖曳模式：{}", self.drag_mode.label());
-                                }
-                            });
-
+                        });
+                } else if let Some(msg) = self.calib_feedback_banner.clone() {
+                    ui.add_space(4.0);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(30, 41, 59))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                        .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("長壓放大：")
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
+                                    egui::RichText::new(msg)
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(226, 232, 240)),
                                 );
-                                let mut hold_f = self.drag_hold_ms as f32;
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut hold_f, 60.0..=400.0)
-                                            .step_by(10.0)
-                                            .suffix("ms"),
-                                    )
-                                    .changed()
-                                {
-                                    self.drag_hold_ms = hold_f.round() as u64;
-                                    if let Some(ref mut p) = self.profile {
-                                        p.drag_hold_ms = self.drag_hold_ms;
-                                        self.pending_profile_save_at =
-                                            Some(Instant::now() + Duration::from_millis(400));
-                                    }
-                                }
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("移動速度：")
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
-                                )
-                                .on_hover_text("數值越大移動越慢、每幀等待越久（利於 iPhone 鏡像畫面穩定與視覺追蹤辨識）");
-                                let mut dur_f = self.drag_duration_ms as f32;
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut dur_f, 120.0..=1200.0)
-                                            .step_by(20.0)
-                                            .suffix("ms (慢→準)"),
-                                    )
-                                    .changed()
-                                {
-                                    self.drag_duration_ms = dur_f.round() as u64;
-                                    if let Some(ref mut p) = self.profile {
-                                        p.drag_duration_ms = self.drag_duration_ms;
-                                        self.pending_profile_save_at =
-                                            Some(Instant::now() + Duration::from_millis(400));
-                                    }
-                                }
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("拖曳偏移：")
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
-                                );
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut self.drag_offset_cells_y, -4.0..=1.0)
-                                            .step_by(0.1)
-                                            .suffix(" 格"),
-                                    )
-                                    .changed()
-                                {
-                                    if let Some(ref mut p) = self.profile {
-                                        p.drag_offset_cells_y = self.drag_offset_cells_y;
-                                        self.pending_profile_save_at =
-                                            Some(Instant::now() + Duration::from_millis(400));
-                                    }
-                                }
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("水平倍率：")
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
-                                );
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut self.drag_gain_x, 0.8..=2.2)
-                                            .step_by(0.05)
-                                            .suffix("x"),
-                                    )
-                                    .changed()
-                                {
-                                    if let Some(ref mut p) = self.profile {
-                                        p.drag_gain_x = self.drag_gain_x;
-                                        self.pending_profile_save_at =
-                                            Some(Instant::now() + Duration::from_millis(400));
-                                    }
-                                }
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("垂直倍率：")
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
-                                );
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut self.drag_gain_y, 0.8..=2.2)
-                                            .step_by(0.05)
-                                            .suffix("x"),
-                                    )
-                                    .changed()
-                                {
-                                    if let Some(ref mut p) = self.profile {
-                                        p.drag_gain_y = self.drag_gain_y;
-                                        self.pending_profile_save_at =
-                                            Some(Instant::now() + Duration::from_millis(400));
-                                    }
-                                }
-                            });
-
-                            let cur_cfg = AutoDragConfig {
-                                hold_ms: self.drag_hold_ms,
-                                duration_ms: self.drag_duration_ms,
-                                offset_cells_y: self.drag_offset_cells_y,
-                                gain_x: self.drag_gain_x,
-                                gain_y: self.drag_gain_y,
-                                pre_focus_click: self.drag_pre_focus_click,
-                                ..AutoDragConfig::default()
-                            };
-                            let can_train_manual = self.profile.is_some()
-                                && self.detection.is_some()
-                                && self.tray_shapes.iter().any(|s| s.as_ref().is_some_and(|x| x.size() > 0));
-                            match draw_drag_debug_panel(
-                                ui,
-                                &mut self.drag_debug_enabled,
-                                &mut self.drag_pre_focus_click,
-                                &mut self.drag_mode,
-                                self.plan.is_some() && self.profile.is_some(),
-                                can_train_manual,
-                                is_dragging,
-                                &self.drag_sessions,
-                                cur_cfg,
-                                self.last_export_path.as_deref(),
-                                HoldCalibView {
-                                    active: self.hold_calib_active,
-                                    stop_index: self.hold_calib_stop_index,
-                                    total_stops: 3,
-                                    shape_name: self.hold_calib_shape_name.as_deref(),
-                                    anchor_cell: self.hold_calib_anchor_cell,
-                                    samples_count: self.hold_calib_samples_count,
-                                    hold_progress: self.hold_calib_progress,
-                                    message: self.hold_calib_message.as_deref(),
-                                },
-                                VisualCalibView {
-                                    active: self.visual_calib_active,
-                                    completed: self.visual_calib_completed,
-                                    total: self.visual_calib_total,
-                                    current_target: self.visual_calib_target.as_ref(),
-                                    phase_message: self.visual_calib_phase.as_deref(),
-                                },
-                                ManualTrainingView {
-                                    active: self.manual_training_active,
-                                    target_count: self.manual_training_target_count,
-                                    samples: &self.manual_training_samples,
-                                    current_target: self.manual_training_target.as_ref(),
-                                    hint: self.manual_training_hint.as_deref(),
-                                },
-                            ) {
-                                DragDebugAction::None => {}
-                                DragDebugAction::StartHoldCalibration => {
-                                    self.start_hold_calibration(ctx);
-                                }
-                                DragDebugAction::CancelHoldCalibration => {
-                                    self.cancel_hold_calibration("已取消按住不放校正");
-                                }
-                                DragDebugAction::StartVisualCalibration => {
-                                    self.start_visual_calibration(ctx);
-                                }
-                                DragDebugAction::CancelVisualCalibration => {
-                                    self.cancel_visual_calibration("已取消視覺自動校正");
-                                }
-                                DragDebugAction::DragModeChanged(mode) => {
-                                    if let Some(ref mut p) = self.profile {
-                                        p.drag_mode = mode;
-                                        self.pending_profile_save_at =
-                                            Some(Instant::now() + Duration::from_millis(120));
-                                    }
-                                    self.status_text = format!("已切換拖曳模式：{}", mode.label());
-                                }
-                                DragDebugAction::StartManualTraining => {
-                                    self.start_manual_training(ctx);
-                                }
-                                DragDebugAction::CancelManualTraining => {
-                                    self.cancel_manual_training("已取消人工拖曳訓練");
-                                }
-                                DragDebugAction::ApplyManualTraining => {
-                                    self.finish_manual_training();
-                                }
-                                DragDebugAction::RunSingleStepTest => {
-                                    self.trigger_auto_drag(ctx, true);
-                                }
-                                DragDebugAction::ExportReport => {
-                                    match export_human_readable_report(&self.drag_sessions, None) {
-                                        Ok(path) => {
-                                            let p = path.display().to_string();
-                                            self.status_text =
-                                                format!("✅ 已匯出拖曳 Debug 報告：{p}");
-                                            self.last_export_path = Some(p);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button(egui::RichText::new("✕").size(10.5)).clicked() {
+                                            self.calib_feedback_banner = None;
                                         }
-                                        Err(err) => {
-                                            self.status_text = format!("匯出報告失敗：{err}");
+                                        let open_btn = egui::Button::new(
+                                            egui::RichText::new("開啟校準")
+                                                .size(11.0)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(Color32::from_rgb(2, 132, 199));
+                                        if ui.add(open_btn).clicked() {
+                                            self.settings_open = true;
+                                            self.settings_tab = SettingsTab::Calibration;
+                                            self.calib_feedback_banner = None;
                                         }
-                                    }
-                                }
-                                DragDebugAction::CopyReport => {
-                                    let text = format_human_readable_report(&self.drag_sessions);
-                                    ctx.copy_text(text);
-                                    self.status_text =
-                                        "📋 已將完整 Debug 報告複製到剪貼簿，可直接貼上！".to_string();
-                                }
-                                DragDebugAction::RevealExportPath => {
-                                    if let Some(ref p) = self.last_export_path {
-                                        let _ = std::process::Command::new("open")
-                                            .arg("-R")
-                                            .arg(p)
-                                            .spawn();
-                                    }
-                                }
-                                DragDebugAction::TagSession { session_id, tag } => {
-                                    let _ = update_session_tag(session_id, tag, "", None);
-                                    if let Some(rec) = self
-                                        .drag_sessions
-                                        .iter_mut()
-                                        .find(|s| s.session_id == session_id)
-                                    {
-                                        rec.user_tag = tag;
-                                    }
-                                    self.status_text =
-                                        format!("已標記測試結果：{}", tag.label());
-                                }
-                                DragDebugAction::ApplySuggestedConfig { config, reason } => {
-                                    self.drag_hold_ms = config.hold_ms;
-                                    self.drag_duration_ms = config.duration_ms;
-                                    self.drag_offset_cells_y = config.offset_cells_y;
-                                    self.drag_gain_x = config.gain_x;
-                                    self.drag_gain_y = config.gain_y;
-                                    self.drag_pre_focus_click = config.pre_focus_click;
-                                    if let Some(ref mut p) = self.profile {
-                                        p.drag_hold_ms = config.hold_ms;
-                                        p.drag_duration_ms = config.duration_ms;
-                                        p.drag_offset_cells_y = config.offset_cells_y;
-                                        p.drag_gain_x = config.gain_x;
-                                        p.drag_gain_y = config.gain_y;
-                                        self.pending_profile_save_at =
-                                            Some(Instant::now() + Duration::from_millis(200));
-                                    }
-                                    self.status_text = format!("🧠 已套用訓練建議：{reason}");
-                                }
-                            }
-                        }
-                    });
+                                    },
+                                );
+                            });
+                        });
+                }
 
                 ui.add_space(6.0);
 
@@ -1932,6 +1778,9 @@ impl eframe::App for AssistantApp {
 
         // 等比縮放截圖預覽框選覆蓋層
         self.render_mac_overlay(ctx);
+
+        // 獨立設定與校準 Viewport 視窗（停靠於主視窗右側）
+        self.render_settings_viewport(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1940,6 +1789,217 @@ impl eframe::App for AssistantApp {
 }
 
 impl AssistantApp {
+    fn render_settings_viewport(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let is_dragging = self.auto_play_running.load(Ordering::Acquire);
+        let cur_cfg = AutoDragConfig {
+            hold_ms: self.drag_hold_ms,
+            duration_ms: self.drag_duration_ms,
+            offset_cells_y: self.drag_offset_cells_y,
+            gain_x: self.drag_gain_x,
+            gain_y: self.drag_gain_y,
+            pre_focus_click: self.drag_pre_focus_click,
+            ..AutoDragConfig::default()
+        };
+        let can_train_manual = self.profile.is_some()
+            && self.detection.is_some()
+            && self
+                .tray_shapes
+                .iter()
+                .any(|s| s.as_ref().is_some_and(|x| x.size() > 0));
+
+        let action = show_settings_viewport(
+            ctx,
+            SettingsState {
+                open: &mut self.settings_open,
+                tab: &mut self.settings_tab,
+                auto_interval_sec: &mut self.auto_interval_sec,
+                recalc_interval_sec: &mut self.recalc_interval_sec,
+                drag_mode: &mut self.drag_mode,
+                drag_hold_ms: &mut self.drag_hold_ms,
+                drag_duration_ms: &mut self.drag_duration_ms,
+                drag_offset_cells_y: &mut self.drag_offset_cells_y,
+                drag_gain_x: &mut self.drag_gain_x,
+                drag_gain_y: &mut self.drag_gain_y,
+                drag_debug_enabled: &mut self.drag_debug_enabled,
+                drag_pre_focus_click: &mut self.drag_pre_focus_click,
+            },
+            SettingsSnapshot {
+                has_profile: self.profile.is_some(),
+                can_run_step: self.plan.is_some() && self.profile.is_some(),
+                can_train_manual,
+                is_dragging,
+                calibrating_region: self.calibrating,
+                sessions: &self.drag_sessions,
+                current_config: cur_cfg,
+                last_export_path: self.last_export_path.as_deref(),
+                hold_calib: HoldCalibView {
+                    active: self.hold_calib_active,
+                    stop_index: self.hold_calib_stop_index,
+                    total_stops: 3,
+                    shape_name: self.hold_calib_shape_name.as_deref(),
+                    anchor_cell: self.hold_calib_anchor_cell,
+                    samples_count: self.hold_calib_samples_count,
+                    hold_progress: self.hold_calib_progress,
+                    message: self.hold_calib_message.as_deref(),
+                },
+                visual_calib: VisualCalibView {
+                    active: self.visual_calib_active,
+                    completed: self.visual_calib_completed,
+                    total: self.visual_calib_total,
+                    current_target: self.visual_calib_target.as_ref(),
+                    phase_message: self.visual_calib_phase.as_deref(),
+                },
+                training: ManualTrainingView {
+                    active: self.manual_training_active,
+                    target_count: self.manual_training_target_count,
+                    samples: &self.manual_training_samples,
+                    current_target: self.manual_training_target.as_ref(),
+                    hint: self.manual_training_hint.as_deref(),
+                },
+            },
+        );
+
+        match action {
+            SettingsAction::None => {}
+            SettingsAction::AutoIntervalChanged => {
+                self.auto_interval_sec = self.auto_interval_sec.clamp(0.1, 2.0);
+                self.detect_hz = (1.0 / self.auto_interval_sec).clamp(0.5, 10.0);
+                if let Some(ref mut p) = self.profile {
+                    p.detect_hz = self.detect_hz;
+                    self.pending_profile_save_at =
+                        Some(Instant::now() + Duration::from_millis(400));
+                }
+                self.sync_shared(false);
+            }
+            SettingsAction::RecalcIntervalChanged => {
+                self.recalc_interval_sec = self.recalc_interval_sec.clamp(0.0, 15.0);
+                if let Some(ref mut p) = self.profile {
+                    p.recalc_interval_sec = self.recalc_interval_sec;
+                    self.pending_profile_save_at =
+                        Some(Instant::now() + Duration::from_millis(400));
+                }
+                self.sync_shared(false);
+            }
+            SettingsAction::DragModeChanged(mode) => {
+                if let Some(ref mut p) = self.profile {
+                    p.drag_mode = mode;
+                    let _ = save_profile(p, None);
+                }
+                self.status_text = format!("已切換拖曳模式：{}", mode.label());
+            }
+            SettingsAction::DragParamChanged => {
+                if let Some(ref mut p) = self.profile {
+                    p.drag_hold_ms = self.drag_hold_ms;
+                    p.drag_duration_ms = self.drag_duration_ms;
+                    p.drag_offset_cells_y = self.drag_offset_cells_y;
+                    p.drag_gain_x = self.drag_gain_x;
+                    p.drag_gain_y = self.drag_gain_y;
+                    self.pending_profile_save_at =
+                        Some(Instant::now() + Duration::from_millis(400));
+                }
+            }
+            SettingsAction::StartRegionSelect => {
+                self.start_calibration(ctx);
+            }
+            SettingsAction::Debug(dbg_act) => {
+                self.handle_drag_debug_action(ctx, dbg_act);
+            }
+        }
+    }
+
+    fn handle_drag_debug_action(&mut self, ctx: &egui::Context, action: DragDebugAction) {
+        match action {
+            DragDebugAction::None => {}
+            DragDebugAction::StartHoldCalibration => {
+                self.start_hold_calibration(ctx);
+            }
+            DragDebugAction::CancelHoldCalibration => {
+                self.cancel_hold_calibration("已取消按住不放校正");
+            }
+            DragDebugAction::StartVisualCalibration => {
+                self.start_visual_calibration(ctx);
+            }
+            DragDebugAction::CancelVisualCalibration => {
+                self.cancel_visual_calibration("已取消視覺自動校正");
+            }
+            DragDebugAction::DragModeChanged(mode) => {
+                if let Some(ref mut p) = self.profile {
+                    p.drag_mode = mode;
+                    self.pending_profile_save_at =
+                        Some(Instant::now() + Duration::from_millis(120));
+                }
+                self.status_text = format!("已切換拖曳模式：{}", mode.label());
+            }
+            DragDebugAction::StartManualTraining => {
+                self.start_manual_training(ctx);
+            }
+            DragDebugAction::CancelManualTraining => {
+                self.cancel_manual_training("已取消人工拖曳訓練");
+            }
+            DragDebugAction::ApplyManualTraining => {
+                self.finish_manual_training();
+            }
+            DragDebugAction::RunSingleStepTest => {
+                self.trigger_auto_drag(ctx, true);
+            }
+            DragDebugAction::ExportReport => {
+                match export_human_readable_report(&self.drag_sessions, None) {
+                    Ok(path) => {
+                        let p = path.display().to_string();
+                        self.status_text = format!("✅ 已匯出拖曳 Debug 報告：{p}");
+                        self.last_export_path = Some(p);
+                    }
+                    Err(err) => {
+                        self.status_text = format!("匯出報告失敗：{err}");
+                    }
+                }
+            }
+            DragDebugAction::CopyReport => {
+                let text = format_human_readable_report(&self.drag_sessions);
+                ctx.copy_text(text);
+                self.status_text =
+                    "📋 已將完整 Debug 報告複製到剪貼簿，可直接貼上！".to_string();
+            }
+            DragDebugAction::RevealExportPath => {
+                if let Some(ref p) = self.last_export_path {
+                    let _ = std::process::Command::new("open").arg("-R").arg(p).spawn();
+                }
+            }
+            DragDebugAction::TagSession { session_id, tag } => {
+                let _ = update_session_tag(session_id, tag, "", None);
+                if let Some(rec) = self
+                    .drag_sessions
+                    .iter_mut()
+                    .find(|s| s.session_id == session_id)
+                {
+                    rec.user_tag = tag;
+                }
+                self.status_text = format!("已標記測試結果：{}", tag.label());
+            }
+            DragDebugAction::ApplySuggestedConfig { config, reason } => {
+                self.drag_hold_ms = config.hold_ms;
+                self.drag_duration_ms = config.duration_ms;
+                self.drag_offset_cells_y = config.offset_cells_y;
+                self.drag_gain_x = config.gain_x;
+                self.drag_gain_y = config.gain_y;
+                self.drag_pre_focus_click = config.pre_focus_click;
+                if let Some(ref mut p) = self.profile {
+                    p.drag_hold_ms = config.hold_ms;
+                    p.drag_duration_ms = config.duration_ms;
+                    p.drag_offset_cells_y = config.offset_cells_y;
+                    p.drag_gain_x = config.gain_x;
+                    p.drag_gain_y = config.gain_y;
+                    self.pending_profile_save_at =
+                        Some(Instant::now() + Duration::from_millis(200));
+                }
+                self.status_text = format!("🧠 已套用訓練建議：{reason}");
+            }
+        }
+    }
+
     fn render_mac_overlay(&mut self, ctx: &egui::Context) {
         let Some(mut overlay) = self.mac_overlay.take() else {
             return;

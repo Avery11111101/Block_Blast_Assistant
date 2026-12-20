@@ -38,6 +38,7 @@ pub enum DragDebugAction {
 }
 
 /// 按住不放停頓校正面板所需的唯讀顯示快照。
+#[derive(Clone, Copy)]
 pub struct HoldCalibView<'a> {
     pub active: bool,
     pub stop_index: usize,
@@ -50,6 +51,7 @@ pub struct HoldCalibView<'a> {
 }
 
 /// 視覺自動校正面板所需的唯讀顯示快照。
+#[derive(Clone, Copy)]
 pub struct VisualCalibView<'a> {
     pub active: bool,
     pub completed: usize,
@@ -59,6 +61,7 @@ pub struct VisualCalibView<'a> {
 }
 
 /// 人工拖曳訓練面板所需的唯讀顯示快照。
+#[derive(Clone, Copy)]
 pub struct ManualTrainingView<'a> {
     pub active: bool,
     pub target_count: usize,
@@ -83,6 +86,7 @@ pub fn draw_drag_debug_panel(
     hold_calib: HoldCalibView<'_>,
     visual_calib: VisualCalibView<'_>,
     training: ManualTrainingView<'_>,
+    show_calibration_controls: bool,
 ) -> DragDebugAction {
     let mut action = DragDebugAction::None;
 
@@ -95,32 +99,34 @@ pub fn draw_drag_debug_panel(
     )
     .default_open(true)
     .show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("拖曳模式：").size(11.5).color(TEXT_MUTED));
-            let prev_mode = *drag_mode;
-            if ui
-                .selectable_label(
-                    *drag_mode == DragMode::FastOpenLoop,
-                    egui::RichText::new(DragMode::FastOpenLoop.label()).size(11.0),
-                )
-                .clicked()
-            {
-                *drag_mode = DragMode::FastOpenLoop;
-            }
-            if ui
-                .selectable_label(
-                    *drag_mode == DragMode::VisualClosedLoop,
-                    egui::RichText::new(DragMode::VisualClosedLoop.label()).size(11.0),
-                )
-                .on_hover_text("拖曳中即時追蹤浮空方塊、棋盤邊晃動量測並連續 2 幀對齊才放開")
-                .clicked()
-            {
-                *drag_mode = DragMode::VisualClosedLoop;
-            }
-            if *drag_mode != prev_mode {
-                action = DragDebugAction::DragModeChanged(*drag_mode);
-            }
-        });
+        if show_calibration_controls {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("拖曳模式：").size(11.5).color(TEXT_MUTED));
+                let prev_mode = *drag_mode;
+                if ui
+                    .selectable_label(
+                        *drag_mode == DragMode::FastOpenLoop,
+                        egui::RichText::new(DragMode::FastOpenLoop.label()).size(11.0),
+                    )
+                    .clicked()
+                {
+                    *drag_mode = DragMode::FastOpenLoop;
+                }
+                if ui
+                    .selectable_label(
+                        *drag_mode == DragMode::VisualClosedLoop,
+                        egui::RichText::new(DragMode::VisualClosedLoop.label()).size(11.0),
+                    )
+                    .on_hover_text("拖曳中即時追蹤浮空方塊、棋盤邊晃動量測並連續 2 幀對齊才放開")
+                    .clicked()
+                {
+                    *drag_mode = DragMode::VisualClosedLoop;
+                }
+                if *drag_mode != prev_mode {
+                    action = DragDebugAction::DragModeChanged(*drag_mode);
+                }
+            });
+        }
 
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(
@@ -134,129 +140,131 @@ pub fn draw_drag_debug_panel(
         });
 
         ui.horizontal_wrapped(|ui| {
-            let hold_text = if hold_calib.active {
-                format!(
-                    "⚓ 校正中 ({}/{})",
-                    hold_calib.stop_index, hold_calib.total_stops
+            if show_calibration_controls {
+                let hold_text = if hold_calib.active {
+                    format!(
+                        "⚓ 校正中 ({}/{})",
+                        hold_calib.stop_index, hold_calib.total_stops
+                    )
+                } else {
+                    "⚓ 按住不放校正 (右下→上→左上)".to_string()
+                };
+                let hold_btn = egui::Button::new(
+                    egui::RichText::new(hold_text)
+                        .size(11.5)
+                        .color(Color32::WHITE),
                 )
-            } else {
-                "⚓ 按住不放校正 (右下→上→左上)".to_string()
-            };
-            let hold_btn = egui::Button::new(
-                egui::RichText::new(hold_text)
-                    .size(11.5)
-                    .color(Color32::WHITE),
-            )
-            .fill(if hold_calib.active {
-                Color32::from_rgb(180, 83, 9)
-            } else {
-                Color32::from_rgb(217, 119, 6)
-            });
-            if !hold_calib.active {
-                if ui
-                    .add_enabled(
-                        can_train_manual && !is_dragging && !visual_calib.active && !training.active,
-                        hold_btn,
-                    )
-                    .on_hover_text("全程按住方塊不放，依序停在右下角→垂直上移→左上角；以最右下突出格精準量測間距與倍率，完成後自動切至絕對位置直達")
-                    .clicked()
-                {
-                    action = DragDebugAction::StartHoldCalibration;
-                }
-            } else {
-                ui.add_enabled(false, hold_btn);
-                if ui
-                    .button(egui::RichText::new("❌ 取消按住校正 (Esc)").size(11.0))
-                    .clicked()
-                {
-                    action = DragDebugAction::CancelHoldCalibration;
-                }
-            }
-
-            let calib_text = if visual_calib.active {
-                format!("🤖 校正中 ({}/{})", visual_calib.completed, visual_calib.total)
-            } else {
-                "🤖 視覺自動校正 (2塊)".to_string()
-            };
-            let calib_btn = egui::Button::new(
-                egui::RichText::new(calib_text)
-                    .size(11.5)
-                    .color(Color32::WHITE),
-            )
-            .fill(if visual_calib.active {
-                Color32::from_rgb(14, 116, 144)
-            } else {
-                Color32::from_rgb(13, 148, 136)
-            });
-            if !visual_calib.active {
-                if ui
-                    .add_enabled(
-                        can_train_manual && !is_dragging && !training.active && !hold_calib.active,
-                        calib_btn,
-                    )
-                    .on_hover_text("全自動抓取並晃動對齊 2 塊不同象限方塊，落地驗證後自動擬合倍率與偏移")
-                    .clicked()
-                {
-                    action = DragDebugAction::StartVisualCalibration;
-                }
-            } else {
-                ui.add_enabled(false, calib_btn);
-                if ui
-                    .button(egui::RichText::new("❌ 取消校正 (Esc)").size(11.0))
-                    .clicked()
-                {
-                    action = DragDebugAction::CancelVisualCalibration;
-                }
-            }
-
-            let train_btn_text = if training.active {
-                format!(
-                    "🎓 範例中 ({}/{})",
-                    training.samples.len(),
-                    training.target_count
-                )
-            } else {
-                "🎓 範例拖曳 (3次)".to_string()
-            };
-            let train_btn = egui::Button::new(
-                egui::RichText::new(train_btn_text)
-                    .size(11.5)
-                    .color(Color32::WHITE),
-            )
-            .fill(if training.active {
-                Color32::from_rgb(190, 24, 93)
-            } else {
-                Color32::from_rgb(124, 58, 237)
-            });
-            if !training.active {
-                if ui
-                    .add_enabled(
-                        can_train_manual && !is_dragging && !visual_calib.active && !hold_calib.active,
-                        train_btn,
-                    )
-                    .on_hover_text("由你親自把方塊拖曳到指定棋盤位置 3 次作為範例，系統自動量測偏移與倍率")
-                    .clicked()
-                {
-                    action = DragDebugAction::StartManualTraining;
-                }
-            } else {
-                ui.add_enabled(false, train_btn);
-                if ui
-                    .button(egui::RichText::new("❌ 取消訓練").size(11.0))
-                    .clicked()
-                {
-                    action = DragDebugAction::CancelManualTraining;
-                }
-                if !training.samples.is_empty()
-                    && ui
-                        .button(
-                            egui::RichText::new(format!("✅ 提前套用 ({}筆)", training.samples.len()))
-                                .size(11.0)
-                                .color(Color32::from_rgb(74, 222, 128)),
+                .fill(if hold_calib.active {
+                    Color32::from_rgb(180, 83, 9)
+                } else {
+                    Color32::from_rgb(217, 119, 6)
+                });
+                if !hold_calib.active {
+                    if ui
+                        .add_enabled(
+                            can_train_manual && !is_dragging && !visual_calib.active && !training.active,
+                            hold_btn,
                         )
+                        .on_hover_text("全程按住方塊不放，依序停在右下角→垂直上移→左上角；以最右下突出格精準量測間距與倍率，完成後自動切至絕對位置直達")
                         .clicked()
-                {
-                    action = DragDebugAction::ApplyManualTraining;
+                    {
+                        action = DragDebugAction::StartHoldCalibration;
+                    }
+                } else {
+                    ui.add_enabled(false, hold_btn);
+                    if ui
+                        .button(egui::RichText::new("❌ 取消按住校正 (Esc)").size(11.0))
+                        .clicked()
+                    {
+                        action = DragDebugAction::CancelHoldCalibration;
+                    }
+                }
+
+                let calib_text = if visual_calib.active {
+                    format!("🤖 校正中 ({}/{})", visual_calib.completed, visual_calib.total)
+                } else {
+                    "🤖 視覺自動校正 (2塊)".to_string()
+                };
+                let calib_btn = egui::Button::new(
+                    egui::RichText::new(calib_text)
+                        .size(11.5)
+                        .color(Color32::WHITE),
+                )
+                .fill(if visual_calib.active {
+                    Color32::from_rgb(14, 116, 144)
+                } else {
+                    Color32::from_rgb(13, 148, 136)
+                });
+                if !visual_calib.active {
+                    if ui
+                        .add_enabled(
+                            can_train_manual && !is_dragging && !training.active && !hold_calib.active,
+                            calib_btn,
+                        )
+                        .on_hover_text("全自動抓取並晃動對齊 2 塊不同象限方塊，落地驗證後自動擬合倍率與偏移")
+                        .clicked()
+                    {
+                        action = DragDebugAction::StartVisualCalibration;
+                    }
+                } else {
+                    ui.add_enabled(false, calib_btn);
+                    if ui
+                        .button(egui::RichText::new("❌ 取消校正 (Esc)").size(11.0))
+                        .clicked()
+                    {
+                        action = DragDebugAction::CancelVisualCalibration;
+                    }
+                }
+
+                let train_btn_text = if training.active {
+                    format!(
+                        "🎓 範例中 ({}/{})",
+                        training.samples.len(),
+                        training.target_count
+                    )
+                } else {
+                    "🎓 範例拖曳 (3次)".to_string()
+                };
+                let train_btn = egui::Button::new(
+                    egui::RichText::new(train_btn_text)
+                        .size(11.5)
+                        .color(Color32::WHITE),
+                )
+                .fill(if training.active {
+                    Color32::from_rgb(190, 24, 93)
+                } else {
+                    Color32::from_rgb(124, 58, 237)
+                });
+                if !training.active {
+                    if ui
+                        .add_enabled(
+                            can_train_manual && !is_dragging && !visual_calib.active && !hold_calib.active,
+                            train_btn,
+                        )
+                        .on_hover_text("由你親自把方塊拖曳到指定棋盤位置 3 次作為範例，系統自動量測偏移與倍率")
+                        .clicked()
+                    {
+                        action = DragDebugAction::StartManualTraining;
+                    }
+                } else {
+                    ui.add_enabled(false, train_btn);
+                    if ui
+                        .button(egui::RichText::new("❌ 取消訓練").size(11.0))
+                        .clicked()
+                    {
+                        action = DragDebugAction::CancelManualTraining;
+                    }
+                    if !training.samples.is_empty()
+                        && ui
+                            .button(
+                                egui::RichText::new(format!("✅ 提前套用 ({}筆)", training.samples.len()))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(74, 222, 128)),
+                            )
+                            .clicked()
+                    {
+                        action = DragDebugAction::ApplyManualTraining;
+                    }
                 }
             }
 
