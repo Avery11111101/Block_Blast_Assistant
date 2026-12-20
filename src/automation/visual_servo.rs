@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::automation::drag_debug::DragStepDebugRecord;
+use crate::automation::drag_debug::{analyze_board_delta, DragStepDebugRecord};
 use crate::automation::mouse_drag::AutoDragConfig;
 use crate::automation::mouse_driver::MouseDriver;
 use crate::automation::visual_tracker::{
     fit_servo_samples, track_dragged_block_with_prior, ServoSample,
 };
 use crate::models::{BlockShape, BoardDetection, CalibrationProfile, PlacementStep, Region};
+use crate::solver::bitboard::apply_move;
 
 /// 將視覺閉迴路拖曳的游標座標嚴格限制在合法操作範圍內：
 /// - 水平方向：嚴格限制於棋盤左右邊界內（內縮 2px），絕不再跑出棋盤外嘗試。
@@ -231,6 +232,54 @@ pub struct VisualServoStepResult {
     pub failure_reason: Option<String>,
 }
 
+fn compute_piece_mask(shape: &BlockShape, row: usize, col: usize) -> u64 {
+    let mut mask = 0u64;
+    for &(dr, dc) in &shape.cells {
+        let rr = row as i32 + dr;
+        let cc = col as i32 + dc;
+        if (0..8).contains(&rr) && (0..8).contains(&cc) {
+            mask |= 1u64 << (rr as usize * 8 + cc as usize);
+        }
+    }
+    mask
+}
+
+/// 比對落地後盤面是否符合預期（支援觸發橫直消行後新增格數少於方塊總格數的情境）。
+/// 回傳 `(matched, cleared_lines, expected_post_bits)`。
+pub fn post_matches_expected_placement(
+    pre_det: &BoardDetection,
+    post_det: &BoardDetection,
+    target_row: usize,
+    target_col: usize,
+    shape: &BlockShape,
+    tray_emptied: bool,
+) -> (bool, usize, u64) {
+    if shape.cells.is_empty() {
+        return (false, 0, pre_det.to_bitboard());
+    }
+    let pre_bits = pre_det.to_bitboard();
+    let piece_mask = compute_piece_mask(shape, target_row, target_col);
+    let (expected_post_bits, cleared_rows, cleared_cols) = apply_move(pre_bits, piece_mask);
+    let cleared_lines = cleared_rows.len() + cleared_cols.len();
+    let post_bits = post_det.to_bitboard();
+
+    let matched = if cleared_lines > 0 {
+        tray_emptied
+            && (post_bits == expected_post_bits
+                || ((post_bits & !expected_post_bits) == 0
+                    && (expected_post_bits & !post_bits).count_ones() <= 1))
+    } else {
+        let (added, dr, dc) =
+            analyze_board_delta(pre_det, post_det, target_row, target_col, shape);
+        (added.len() == shape.cells.len()
+            && dr.is_some_and(|r| r.abs() < 0.05)
+            && dc.is_some_and(|c| c.abs() < 0.05))
+            || ((pre_bits & piece_mask) == 0 && post_bits == expected_post_bits)
+    };
+
+    (matched, cleared_lines, expected_post_bits)
+}
+
 /// 挑選最適合視覺自動校正的合法位置（優先不消排，並強制與上一塊不同象限）。
 pub fn pick_calibration_target(
     detection: &BoardDetection,
@@ -315,7 +364,7 @@ pub fn execute_visual_servo_drag_step(
     mut on_phase: impl FnMut(&str),
     mut on_track: impl FnMut(VisualTrackOverlay),
 ) -> VisualServoStepResult {
-    use crate::automation::drag_debug::{analyze_board_delta, compute_tray_slot_energy};
+    use crate::automation::drag_debug::compute_tray_slot_energy;
     use crate::capture::screen_capture::ScreenCapturer;
     use crate::vision::board_detector::BoardDetector;
 
@@ -355,13 +404,16 @@ pub fn execute_visual_servo_drag_step(
         added_board_cells: Vec::new(),
         estimated_delta_row: None,
         estimated_delta_col: None,
+        failure_reason: None,
     };
 
     let mouse = match MouseDriver::new() {
         Ok(m) => m,
         Err(reason) => {
+            let mut rec = make_empty_record(start_x, start_y, true);
+            rec.failure_reason = Some(reason.clone());
             return VisualServoStepResult {
-                debug_record: make_empty_record(start_x, start_y, true),
+                debug_record: rec,
                 samples: Vec::new(),
                 matched_expected: false,
                 failure_reason: Some(reason),
@@ -387,11 +439,14 @@ pub fn execute_visual_servo_drag_step(
 
     on_phase("擷取基準棋盤...");
     let Ok((baseline_board, baseline_tray)) = capturer.capture_game_pair(profile, 1) else {
+        let reason = "無法擷取拖曳前基準畫面".to_string();
+        let mut rec = make_empty_record(start_x, start_y, true);
+        rec.failure_reason = Some(reason.clone());
         return VisualServoStepResult {
-            debug_record: make_empty_record(start_x, start_y, true),
+            debug_record: rec,
             samples: Vec::new(),
             matched_expected: false,
-            failure_reason: Some("無法擷取拖曳前基準畫面".to_string()),
+            failure_reason: Some(reason),
         };
     };
     let pre_det = detector.detect(&baseline_board, &profile.colors);
@@ -419,11 +474,14 @@ pub fn execute_visual_servo_drag_step(
     mouse.left_down(start_x, start_y);
     if !sleep_chk(config.hold_ms.max(60)) {
         mouse.left_up(start_x, start_y);
+        let reason = "使用者已取消".to_string();
+        let mut rec = make_empty_record(start_x, start_y, true);
+        rec.failure_reason = Some(reason.clone());
         return VisualServoStepResult {
-            debug_record: make_empty_record(start_x, start_y, true),
+            debug_record: rec,
             samples: Vec::new(),
             matched_expected: false,
-            failure_reason: Some("使用者已取消".to_string()),
+            failure_reason: Some(reason),
         };
     }
     let down_hold_ms = t_hold.elapsed().as_millis() as u64;
@@ -527,8 +585,10 @@ pub fn execute_visual_servo_drag_step(
         } else {
             "推進至棋盤上方仍未偵測到浮空方塊（可能未抓起或辨識門檻過高）".to_string()
         };
+        let mut rec = make_empty_record(cur_x, cur_y, true);
+        rec.failure_reason = Some(reason.clone());
         return VisualServoStepResult {
-            debug_record: make_empty_record(cur_x, cur_y, true),
+            debug_record: rec,
             samples,
             matched_expected: false,
             failure_reason: Some(reason),
@@ -771,7 +831,10 @@ pub fn execute_visual_servo_drag_step(
     if abort.load(Ordering::Relaxed) && failed_reason.is_none() {
         failed_reason = Some("使用者已取消".to_string());
     } else if aligned_streak < 2 && failed_reason.is_none() {
-        failed_reason = Some("對齊逾時（8 秒內未能連續 2 幀對齊目標格）".to_string());
+        failed_reason = Some(format!(
+            "對齊逾時（{:.0} 秒內未能連續 2 幀對齊目標格）",
+            timings.timeout_ms as f64 / 1000.0
+        ));
     }
 
     let aborted = failed_reason.is_some();
@@ -791,6 +854,7 @@ pub fn execute_visual_servo_drag_step(
         rec.drag_steps = drag_steps;
         rec.pre_tray_slot_energy = Some(pre_energy);
         rec.pre_board_occupied = Some(pre_det.occupied_count());
+        rec.failure_reason = Some(reason.clone());
         return VisualServoStepResult {
             debug_record: rec,
             samples,
@@ -799,50 +863,90 @@ pub fn execute_visual_servo_drag_step(
         };
     }
 
-    // 5. 落地驗證（比對新增格是否與預想位置 100% 一致）
+    // 5. 落地驗證（比對預期盤面，含橫直同步消除後之預期結果）
     on_phase("驗證落地結果是否與預想一致...");
     let _ = sleep_chk(260);
-    let (post_energy, tray_emptied, post_occ, added_cells, d_row, d_col, matched) =
-        if let Ok((post_b, post_t)) = capturer.capture_game_pair(profile, 1) {
-            let post_det = detector.detect(&post_b, &profile.colors);
-            let pe = compute_tray_slot_energy(&post_t, slot_idx);
-            let emptied = pre_energy > 0.03 && pe < (pre_energy * 0.45);
-            let (added, dr, dc) =
-                analyze_board_delta(&pre_det, &post_det, step.row, step.col, &step.shape);
-            let exact_match = dr.is_some_and(|r| r.abs() < 0.05)
-                && dc.is_some_and(|c| c.abs() < 0.05)
-                && added.len() == step.shape.cells.len();
-            if exact_match {
-                samples.push(ServoSample {
-                    start_x,
-                    start_y,
-                    cursor_x: cur_x,
-                    cursor_y: cur_y,
-                    block_center_x: goal_cx,
-                    block_center_y: goal_cy,
-                    cell_h,
-                    weight: 3.0,
-                });
-            }
-            (
-                Some(pe),
-                Some(emptied),
-                Some(post_det.occupied_count()),
-                added,
-                dr,
-                dc,
-                exact_match,
-            )
-        } else {
-            (None, None, None, Vec::new(), None, None, false)
+    let Ok((post_b, post_t)) = capturer.capture_game_pair(profile, 1) else {
+        let reason = "無法擷取落地後確認畫面".to_string();
+        let mut rec = make_empty_record(cur_x, cur_y, false);
+        rec.move_ms = move_ms;
+        rec.down_hold_ms = down_hold_ms;
+        rec.drag_ms = drag_ms;
+        rec.settle_ms = settle_ms;
+        rec.drag_steps = drag_steps;
+        rec.pre_tray_slot_energy = Some(pre_energy);
+        rec.pre_board_occupied = Some(pre_det.occupied_count());
+        rec.failure_reason = Some(reason.clone());
+        return VisualServoStepResult {
+            debug_record: rec,
+            samples,
+            matched_expected: false,
+            failure_reason: Some(reason),
         };
+    };
 
+    let mut post_det = detector.detect(&post_b, &profile.colors);
+    let mut post_energy = compute_tray_slot_energy(&post_t, slot_idx);
+    let mut tray_emptied = pre_energy > 0.03 && post_energy < (pre_energy * 0.45);
+    let (mut matched, mut cleared_lines, mut expected_post_bits) =
+        post_matches_expected_placement(
+            &pre_det,
+            &post_det,
+            step.row,
+            step.col,
+            &step.shape,
+            tray_emptied,
+        );
+
+    // 若觸發消行但初次截圖尚未穩定，多等 280ms 重擷取確認（避免消行動畫閃爍格干擾）
+    if cleared_lines > 0 && !matched {
+        let _ = sleep_chk(280);
+        if let Ok((retry_b, retry_t)) = capturer.capture_game_pair(profile, 1) {
+            post_det = detector.detect(&retry_b, &profile.colors);
+            post_energy = compute_tray_slot_energy(&retry_t, slot_idx);
+            tray_emptied = pre_energy > 0.03 && post_energy < (pre_energy * 0.45);
+            let retry_res = post_matches_expected_placement(
+                &pre_det,
+                &post_det,
+                step.row,
+                step.col,
+                &step.shape,
+                tray_emptied,
+            );
+            matched = retry_res.0;
+            cleared_lines = retry_res.1;
+            expected_post_bits = retry_res.2;
+        }
+    }
+
+    let (added_cells, d_row, d_col) =
+        analyze_board_delta(&pre_det, &post_det, step.row, step.col, &step.shape);
+    if matched {
+        samples.push(ServoSample {
+            start_x,
+            start_y,
+            cursor_x: cur_x,
+            cursor_y: cur_y,
+            block_center_x: goal_cx,
+            block_center_y: goal_cy,
+            cell_h,
+            weight: 3.0,
+        });
+    }
+
+    let post_occ = post_det.occupied_count();
     let failure_reason = if matched {
         None
+    } else if cleared_lines > 0 {
+        Some(format!(
+            "落地位置與預想不符（觸發 {cleared_lines} 條消行，tray_emptied={tray_emptied}, 預期格數={}, 實測格數={post_occ}, 偏差 d_row={d_row:?}, d_col={d_col:?}）",
+            expected_post_bits.count_ones()
+        ))
     } else {
         Some(format!(
-            "落地位置與預想不符（偏差 d_row={:?}, d_col={:?}）",
-            d_row, d_col
+            "落地位置與預想不符（未觸發消行，新增格數={}/{}, 偏差 d_row={d_row:?}, d_col={d_col:?}）",
+            added_cells.len(),
+            step.shape.cells.len()
         ))
     };
 
@@ -865,13 +969,14 @@ pub fn execute_visual_servo_drag_step(
             drag_steps,
             aborted: false,
             pre_tray_slot_energy: Some(pre_energy),
-            post_tray_slot_energy: post_energy,
-            tray_emptied,
+            post_tray_slot_energy: Some(post_energy),
+            tray_emptied: Some(tray_emptied),
             pre_board_occupied: Some(pre_det.occupied_count()),
-            post_board_occupied: post_occ,
+            post_board_occupied: Some(post_occ),
             added_board_cells: added_cells,
             estimated_delta_row: d_row,
             estimated_delta_col: d_col,
+            failure_reason: failure_reason.clone(),
         },
         samples,
         matched_expected: matched,
@@ -938,7 +1043,7 @@ pub fn spawn_visual_auto_calibration(
                 prev_quadrant,
             ) else {
                 let _ = tx.send(VisualCalibEvent::Failed {
-                    reason: "找不到可放入不同象限的合法校正方塊".to_string(),
+                    reason: "找不到合法的校正方塊（盤面可能已滿或槽位辨識為空）".to_string(),
                 });
                 return;
             };

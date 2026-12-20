@@ -17,7 +17,7 @@ pub struct BlockDetector {
 impl Default for BlockDetector {
     fn default() -> Self {
         Self {
-            min_area_ratio: 0.008,
+            min_area_ratio: 0.015,
         }
     }
 }
@@ -79,6 +79,7 @@ impl BlockDetector {
                 &slot_bgr,
                 colors.tray_delta_threshold,
                 edge_threshold,
+                expected_cell_px,
             );
         }
 
@@ -110,7 +111,8 @@ impl BlockDetector {
                                 Some(cand_cell_px),
                                 Some(crop_bgr),
                             );
-                            if shape.size() > 0 {
+                            let min_conf = if shape.name == "1x1" { 0.65 } else { 0.55 };
+                            if shape.size() > 0 && conf >= min_conf {
                                 cand_results[idx] = Some(shape.with_slot(idx as i32, Some(conf)));
                                 total_conf += conf;
                             }
@@ -133,7 +135,8 @@ impl BlockDetector {
             if let Some((crop_mask, crop_bgr)) = crops[idx].as_ref() {
                 let (shape, conf) =
                     match_mask_to_shape(crop_mask, expected_cell_px, Some(crop_bgr));
-                if shape.size() > 0 {
+                let min_conf = if shape.name == "1x1" { 0.65 } else { 0.55 };
+                if shape.size() > 0 && conf >= min_conf {
                     results[idx] = Some(shape.with_slot(idx as i32, Some(conf)));
                 }
             }
@@ -148,6 +151,7 @@ impl BlockDetector {
         slot_bgr: &BgrImage,
         color_threshold: f32,
         edge_threshold: f32,
+        expected_cell_px: Option<f32>,
     ) -> Option<(MaskImage, BgrImage)> {
         let sh = slot_dist.height;
         let sw = slot_dist.width;
@@ -180,6 +184,7 @@ impl BlockDetector {
 
         let mut valid_mask = MaskImage::zeros(sw, sh);
         let mut has_valid = false;
+        let mut valid_fg_pixels = 0usize;
         let mut y_min = sh;
         let mut y_max = 0usize;
         let mut x_min = sw;
@@ -192,6 +197,7 @@ impl BlockDetector {
                 if lbl > 0 && areas[lbl] >= min_comp_area {
                     valid_mask.data[row + x] = 255;
                     has_valid = true;
+                    valid_fg_pixels += 1;
                     if y < y_min {
                         y_min = y;
                     }
@@ -210,6 +216,16 @@ impl BlockDetector {
 
         if !has_valid {
             return None;
+        }
+
+        let crop_w = x_max + 1 - x_min;
+        let crop_h = y_max + 1 - y_min;
+        if let Some(px) = expected_cell_px.filter(|&px| px > 4.0) {
+            if (crop_w.max(crop_h) as f32) < px * 0.55
+                || (valid_fg_pixels as f32) < px * px * 0.30
+            {
+                return None;
+            }
         }
 
         let crop_mask = valid_mask.crop(x_min, y_min, x_max + 1, y_max + 1);

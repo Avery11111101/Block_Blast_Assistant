@@ -202,6 +202,7 @@ pub fn execute_plan_drag_with_tracking(
     let mut step_records = Vec::new();
     let mut active_config = config;
     let mut updated_config: Option<AutoDragConfig> = None;
+    let mut session_error: Option<String> = None;
 
     for (idx, step) in plan.steps.iter().take(total_planned_steps).enumerate() {
         if abort.load(Ordering::Relaxed) {
@@ -237,7 +238,12 @@ pub fn execute_plan_drag_with_tracking(
                 completed += 1;
             }
             let failed_abort = res.debug_record.aborted;
-            step_records.push(res.debug_record);
+            let mut record = res.debug_record;
+            record.failure_reason = res.failure_reason.clone();
+            if failed_abort {
+                session_error = res.failure_reason.clone();
+            }
+            step_records.push(record);
             if failed_abort {
                 break;
             }
@@ -346,6 +352,8 @@ pub fn execute_plan_drag_with_tracking(
 
         if aborted {
             mouse.left_up(last_x, last_y);
+            let reason = "使用者已取消".to_string();
+            session_error = Some(reason.clone());
             step_records.push(DragStepDebugRecord {
                 step_index: idx,
                 slot_index: slot_idx,
@@ -371,6 +379,7 @@ pub fn execute_plan_drag_with_tracking(
                 added_board_cells: Vec::new(),
                 estimated_delta_row: None,
                 estimated_delta_col: None,
+                failure_reason: Some(reason),
             });
             break;
         }
@@ -434,6 +443,7 @@ pub fn execute_plan_drag_with_tracking(
             added_board_cells: added_cells,
             estimated_delta_row: d_row,
             estimated_delta_col: d_col,
+            failure_reason: None,
         });
 
         if idx + 1 < total_planned_steps && !sleep_interruptible(config.step_pause_ms, abort) {
@@ -453,7 +463,7 @@ pub fn execute_plan_drag_with_tracking(
             config: AutoDragConfigSnapshot::from_config(active_config, single_step_only),
             completed_steps: completed,
             total_planned_steps,
-            error: None,
+            error: session_error,
             user_tag: DragOutcomeTag::Untagged,
             user_note: String::new(),
             steps: step_records,

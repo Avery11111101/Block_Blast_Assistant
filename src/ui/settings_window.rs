@@ -28,10 +28,10 @@ pub enum SettingsTab {
 impl SettingsTab {
     fn label(self) -> &'static str {
         match self {
-            Self::Calibration => "🎯 校準",
-            Self::Tuning => "🎚 參數",
-            Self::Debug => "🧪 紀錄",
-            Self::Tutorial => "📖 教學",
+            Self::Calibration => "校準",
+            Self::Tuning => "參數",
+            Self::Debug => "紀錄",
+            Self::Tutorial => "教學",
         }
     }
 }
@@ -287,7 +287,7 @@ fn draw_calibration_tab(
     // 區域重新框選
     if draw_calib_card(
         ui,
-        "📐 遊戲區域框選",
+        "遊戲區域框選",
         "重新指定 8×8 棋盤與下方三槽位位置",
         if snapshot.has_profile {
             "已設定"
@@ -319,8 +319,23 @@ fn draw_calibration_tab(
             "進行中 {}/{}",
             snapshot.visual_calib.completed, snapshot.visual_calib.total
         )
+    } else if snapshot.visual_calib.last_error.is_some() {
+        "上次未完成".to_string()
     } else {
         "推薦".to_string()
+    };
+    let visual_subtitle = if snapshot.visual_calib.active {
+        snapshot
+            .visual_calib
+            .phase_message
+            .unwrap_or("自動抓取 2 塊方塊對齊並擬合參數")
+    } else if let Some(err) = snapshot.visual_calib.last_error {
+        err
+    } else {
+        snapshot
+            .visual_calib
+            .phase_message
+            .unwrap_or("自動抓取 2 塊方塊對齊並擬合參數")
     };
     let visual_btn_text = if snapshot.visual_calib.active {
         "取消校正 (Esc)"
@@ -332,15 +347,17 @@ fn draw_calibration_tab(
             && !snapshot.is_dragging
             && !snapshot.hold_calib.active
             && !snapshot.training.active);
+    let visual_accent = if !snapshot.visual_calib.active && snapshot.visual_calib.last_error.is_some() {
+        Color32::from_rgb(245, 158, 11)
+    } else {
+        Color32::from_rgb(45, 212, 191)
+    };
     if draw_calib_card(
         ui,
-        "🤖 視覺自動校正",
-        snapshot
-            .visual_calib
-            .phase_message
-            .unwrap_or("自動抓取 2 塊方塊對齊並擬合參數"),
+        "視覺自動校正",
+        visual_subtitle,
         &visual_status,
-        Color32::from_rgb(45, 212, 191),
+        visual_accent,
         visual_btn_text,
         visual_enabled,
         if snapshot.visual_calib.active {
@@ -483,7 +500,7 @@ fn draw_calibration_tab(
     if !snapshot.can_train_manual {
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new("⚠ 請先框選區域並辨識出至少 1 塊方塊")
+            egui::RichText::new("請先框選區域並辨識出至少 1 塊方塊")
                 .size(11.0)
                 .color(Color32::from_rgb(250, 204, 21)),
         );

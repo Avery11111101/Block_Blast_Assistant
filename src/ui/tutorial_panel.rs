@@ -112,7 +112,7 @@ pub fn draw_tutorial_panel(ui: &mut egui::Ui, has_profile: bool) -> TutorialActi
         .inner_margin(egui::Margin::same(8.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("💡").size(13.0));
+                ui.label(egui::RichText::new("[提示]").size(11.5).strong().color(Color32::from_rgb(56, 189, 248)));
                 ui.label(
                     egui::RichText::new("主畫面提示：滑鼠移到任何按鈕或滑桿上可查看說明。")
                         .size(11.5)

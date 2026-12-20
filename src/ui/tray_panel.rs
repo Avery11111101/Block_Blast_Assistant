@@ -46,6 +46,9 @@ pub fn draw_tray_panel(
                     .position(|step| step.slot_index == idx as i32)
             });
 
+            let is_low_conf = shape.is_some_and(|s| s.confidence < 0.70);
+            let low_conf_color = Color32::from_rgb(245, 158, 11);
+
             let (title, title_color, fill, border) = match (shape, step_idx) {
                 (None, _) => (
                     format!("槽位 {}（空）", idx + 1),
@@ -55,29 +58,43 @@ pub fn draw_tray_panel(
                 ),
                 (Some(s), Some(si)) => {
                     let (f, b, _) = STEP_PALETTE[si % STEP_PALETTE.len()];
+                    let warn = if is_low_conf { " !" } else { "" };
                     (
                         format!(
-                            "第 {} 步 · {} ({}%)",
+                            "第 {} 步 · {} ({}%){}",
                             si + 1,
                             s.name,
-                            (s.confidence * 100.0) as i32
+                            (s.confidence * 100.0) as i32,
+                            warn,
                         ),
-                        b,
+                        if is_low_conf { low_conf_color } else { b },
                         f,
-                        b,
+                        if is_low_conf { low_conf_color } else { b },
                     )
                 }
-                (Some(s), None) => (
-                    format!(
-                        "槽位 {} · {} ({}%)",
-                        idx + 1,
-                        s.name,
-                        (s.confidence * 100.0) as i32
-                    ),
-                    Color32::from_rgb(250, 204, 21),
-                    Color32::from_rgb(100, 116, 139),
-                    Color32::from_rgb(250, 204, 21),
-                ),
+                (Some(s), None) => {
+                    let warn = if is_low_conf { " !" } else { "" };
+                    (
+                        format!(
+                            "槽位 {} · {} ({}%){}",
+                            idx + 1,
+                            s.name,
+                            (s.confidence * 100.0) as i32,
+                            warn,
+                        ),
+                        if is_low_conf {
+                            low_conf_color
+                        } else {
+                            Color32::from_rgb(250, 204, 21)
+                        },
+                        Color32::from_rgb(100, 116, 139),
+                        if is_low_conf {
+                            low_conf_color
+                        } else {
+                            Color32::from_rgb(250, 204, 21)
+                        },
+                    )
+                }
             };
 
             egui::Frame::none()

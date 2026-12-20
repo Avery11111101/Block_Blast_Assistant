@@ -116,6 +116,8 @@ pub struct DragStepDebugRecord {
     pub added_board_cells: Vec<(usize, usize)>,
     pub estimated_delta_row: Option<f32>,
     pub estimated_delta_col: Option<f32>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
 }
 
 /// 單次自動拖曳訓練 Debug 完整紀錄。
@@ -381,6 +383,9 @@ pub fn format_human_readable_report(sessions: &[DragSessionDebugRecord]) -> Stri
                 st.estimated_delta_row,
                 st.estimated_delta_col
             ));
+            if let Some(ref reason) = st.failure_reason {
+                out.push_str(&format!("    失敗原因：{reason}\n"));
+            }
         }
         out.push('\n');
     }

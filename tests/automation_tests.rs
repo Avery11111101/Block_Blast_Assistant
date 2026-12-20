@@ -101,6 +101,7 @@ fn test_analyze_board_delta_and_suggest_config() {
             added_board_cells: added,
             estimated_delta_row: dr,
             estimated_delta_col: dc,
+            failure_reason: None,
         }],
     };
 
@@ -280,6 +281,7 @@ fn test_suggest_config_unblocks_offset_too_low_without_delta() {
             added_board_cells: vec![],
             estimated_delta_row: None,
             estimated_delta_col: None,
+            failure_reason: None,
         }],
     };
 
@@ -739,4 +741,35 @@ fn test_tracker_rejects_oversized_merged_preview_blob() {
     if let Some(st) = tracked {
         assert_eq!(st.blob_area_px, 0, "oversized 1.33x blob should be rejected, got scale={}", st.detected_scale);
     }
+}
+
+#[test]
+fn test_post_matches_expected_placement_with_line_clear() {
+    use block_blast_assistant::automation::visual_servo::post_matches_expected_placement;
+
+    let mut pre = BoardDetection::empty();
+    // 第 7 列預先填滿 col 2..8，放入 2x2 到 (row=6, col=0) 將觸發第 7 列整列消除
+    for c in 2..8 {
+        pre.grid[7][c] = true;
+    }
+
+    let shape = BlockShape::new("2x2", vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+    let mut post = BoardDetection::empty();
+    // 消除後僅保留第 6 列剛放入的 (6,0) 與 (6,1)，新增格數 2 < 方塊格數 4
+    post.grid[6][0] = true;
+    post.grid[6][1] = true;
+
+    let (added, _, _) = analyze_board_delta(&pre, &post, 6, 0, &shape);
+    assert!(added.len() < shape.cells.len());
+
+    let (matched, cleared_lines, expected_bits) =
+        post_matches_expected_placement(&pre, &post, 6, 0, &shape, true);
+    assert!(matched, "line-clear placement should still match expected board");
+    assert_eq!(cleared_lines, 1);
+    assert_eq!(post.to_bitboard(), expected_bits);
+
+    // 若槽位未清空，消行後不應誤判為成功
+    let (not_emptied_match, _, _) =
+        post_matches_expected_placement(&pre, &post, 6, 0, &shape, false);
+    assert!(!not_emptied_match);
 }

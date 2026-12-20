@@ -58,6 +58,7 @@ pub struct VisualCalibView<'a> {
     pub total: usize,
     pub current_target: Option<&'a CalibrationTarget>,
     pub phase_message: Option<&'a str>,
+    pub last_error: Option<&'a str>,
 }
 
 /// 人工拖曳訓練面板所需的唯讀顯示快照。
@@ -92,7 +93,7 @@ pub fn draw_drag_debug_panel(
 
     ui.add_space(4.0);
     egui::CollapsingHeader::new(
-        egui::RichText::new("🧪 自動拖曳訓練 Debug / Log 匯出")
+        egui::RichText::new("自動拖曳訓練 Debug / Log 匯出")
             .size(12.0)
             .strong()
             .color(Color32::from_rgb(125, 211, 252)),
@@ -173,7 +174,7 @@ pub fn draw_drag_debug_panel(
                 } else {
                     ui.add_enabled(false, hold_btn);
                     if ui
-                        .button(egui::RichText::new("❌ 取消按住校正 (Esc)").size(11.0))
+                        .button(egui::RichText::new("× 取消按住校正 (Esc)").size(11.0))
                         .clicked()
                     {
                         action = DragDebugAction::CancelHoldCalibration;
@@ -181,9 +182,9 @@ pub fn draw_drag_debug_panel(
                 }
 
                 let calib_text = if visual_calib.active {
-                    format!("🤖 校正中 ({}/{})", visual_calib.completed, visual_calib.total)
+                    format!("校正中 ({}/{})", visual_calib.completed, visual_calib.total)
                 } else {
-                    "🤖 視覺自動校正 (2塊)".to_string()
+                    "視覺自動校正 (2塊)".to_string()
                 };
                 let calib_btn = egui::Button::new(
                     egui::RichText::new(calib_text)
@@ -209,7 +210,7 @@ pub fn draw_drag_debug_panel(
                 } else {
                     ui.add_enabled(false, calib_btn);
                     if ui
-                        .button(egui::RichText::new("❌ 取消校正 (Esc)").size(11.0))
+                        .button(egui::RichText::new("× 取消校正 (Esc)").size(11.0))
                         .clicked()
                     {
                         action = DragDebugAction::CancelVisualCalibration;
@@ -249,7 +250,7 @@ pub fn draw_drag_debug_panel(
                 } else {
                     ui.add_enabled(false, train_btn);
                     if ui
-                        .button(egui::RichText::new("❌ 取消訓練").size(11.0))
+                        .button(egui::RichText::new("× 取消訓練").size(11.0))
                         .clicked()
                     {
                         action = DragDebugAction::CancelManualTraining;
@@ -257,7 +258,7 @@ pub fn draw_drag_debug_panel(
                     if !training.samples.is_empty()
                         && ui
                             .button(
-                                egui::RichText::new(format!("✅ 提前套用 ({}筆)", training.samples.len()))
+                                egui::RichText::new(format!("提前套用 ({}筆)", training.samples.len()))
                                     .size(11.0)
                                     .color(Color32::from_rgb(74, 222, 128)),
                             )
@@ -269,7 +270,7 @@ pub fn draw_drag_debug_panel(
             }
 
             let test_btn = egui::Button::new(
-                egui::RichText::new("🎯 單步測試 (第1塊)")
+                egui::RichText::new("單步測試 (第1塊)")
                     .size(11.5)
                     .color(Color32::WHITE),
             )
@@ -285,7 +286,7 @@ pub fn draw_drag_debug_panel(
             }
 
             let export_btn = egui::Button::new(
-                egui::RichText::new("💾 匯出 Debug Log")
+                egui::RichText::new("匯出 Debug Log")
                     .size(11.5)
                     .color(Color32::WHITE),
             )
@@ -298,7 +299,7 @@ pub fn draw_drag_debug_panel(
             }
 
             let copy_btn = egui::Button::new(
-                egui::RichText::new("📋 複製報告")
+                egui::RichText::new("複製報告")
                     .size(11.5)
                     .color(Color32::WHITE),
             )
@@ -365,7 +366,7 @@ pub fn draw_drag_debug_panel(
                     if let Some(t) = visual_calib.current_target {
                         ui.label(
                             egui::RichText::new(format!(
-                                "🤖 視覺自動校正 {}/{}：槽位 {} ({}) → 目標格 (第 {} 列, 第 {} 欄)",
+                                "視覺自動校正 {}/{}：槽位 {} ({}) → 目標格 (第 {} 列, 第 {} 欄)",
                                 (visual_calib.completed + 1).min(visual_calib.total),
                                 visual_calib.total,
                                 t.slot_index + 1,
@@ -398,7 +399,7 @@ pub fn draw_drag_debug_panel(
                     if let Some(t) = training.current_target {
                         ui.label(
                             egui::RichText::new(format!(
-                                "👉 第 {}/{} 次：請人工將【槽位 {} ({})】拖到棋盤粉紅「目標」格 (第 {} 列, 第 {} 欄)",
+                                "第 {}/{} 次：請人工將【槽位 {} ({})】拖到棋盤粉紅「目標」格 (第 {} 列, 第 {} 欄)",
                                 training.samples.len() + 1,
                                 training.target_count,
                                 t.slot_index + 1,
@@ -412,7 +413,7 @@ pub fn draw_drag_debug_panel(
                         );
                     } else {
                         ui.label(
-                            egui::RichText::new("⏳ 正在等待或辨識下一組可拖曳方塊...")
+                            egui::RichText::new("正在等待或辨識下一組可拖曳方塊...")
                                 .size(11.0)
                                 .color(Color32::from_rgb(250, 204, 21)),
                         );
@@ -450,7 +451,7 @@ pub fn draw_drag_debug_panel(
                         .color(Color32::from_rgb(74, 222, 128)),
                 );
                 if ui
-                    .button(egui::RichText::new("📂 打開所在位置").size(10.5))
+                    .button(egui::RichText::new("打開所在位置").size(10.5))
                     .clicked()
                 {
                     action = DragDebugAction::RevealExportPath;
@@ -477,6 +478,13 @@ pub fn draw_drag_debug_panel(
                         .color(Color32::from_rgb(226, 232, 240)),
                     );
 
+                    if let Some(ref err) = latest.error {
+                        ui.label(
+                            egui::RichText::new(format!("中斷原因：{err}"))
+                                .size(10.5)
+                                .color(Color32::from_rgb(248, 113, 113)),
+                        );
+                    }
                     if let Some(st) = latest.steps.first() {
                         ui.label(
                             egui::RichText::new(format!(
@@ -489,6 +497,13 @@ pub fn draw_drag_debug_panel(
                             .size(10.5)
                             .color(TEXT_MUTED),
                         );
+                        if let Some(ref reason) = st.failure_reason {
+                            ui.label(
+                                egui::RichText::new(format!("步驟狀態：{reason}"))
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(251, 191, 36)),
+                            );
+                        }
                     }
 
                     ui.add_space(3.0);
@@ -499,11 +514,11 @@ pub fn draw_drag_debug_panel(
                     );
                     ui.horizontal_wrapped(|ui| {
                         let tags = [
-                            (DragOutcomeTag::Success, "✅ 成功"),
-                            (DragOutcomeTag::MissedGrab, "❌ 沒抓到"),
-                            (DragOutcomeTag::DroppedEarly, "⚠️ 半路掉"),
-                            (DragOutcomeTag::OffsetTooHigh, "⬆️ 放太高"),
-                            (DragOutcomeTag::OffsetTooLow, "⬇️ 放太低"),
+                            (DragOutcomeTag::Success, "成功"),
+                            (DragOutcomeTag::MissedGrab, "沒抓到"),
+                            (DragOutcomeTag::DroppedEarly, "半路掉"),
+                            (DragOutcomeTag::OffsetTooHigh, "放太高"),
+                            (DragOutcomeTag::OffsetTooLow, "放太低"),
                         ];
                         for (tag, label) in tags {
                             let selected = latest.user_tag == tag;
@@ -533,7 +548,7 @@ pub fn draw_drag_debug_panel(
             if let Some((suggested, reason)) = suggest_calibrated_config(sessions, current_config) {
                 ui.add_space(4.0);
                 let apply_btn = egui::Button::new(
-                    egui::RichText::new("🧠 套用自動訓練建議參數")
+                    egui::RichText::new("套用自動訓練建議參數")
                         .size(11.0)
                         .color(Color32::WHITE),
                 )
@@ -547,7 +562,7 @@ pub fn draw_drag_debug_panel(
             }
         } else {
             ui.label(
-                egui::RichText::new("尚無拖曳測試紀錄，請先辨識棋盤後按「🎯 單步測試」")
+                egui::RichText::new("尚無拖曳測試紀錄，請先辨識棋盤後按「單步測試」")
                     .size(10.5)
                     .color(TEXT_MUTED),
             );

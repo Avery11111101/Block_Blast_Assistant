@@ -137,6 +137,8 @@ pub struct AssistantApp {
     #[allow(dead_code)]
     visual_calib_phase: Option<String>,
     #[allow(dead_code)]
+    visual_calib_last_error: Option<String>,
+    #[allow(dead_code)]
     visual_calib_cancel: Arc<AtomicBool>,
     hold_calib_active: bool,
     hold_calib_stop_index: usize,
@@ -311,6 +313,7 @@ impl AssistantApp {
             visual_calib_total: 2,
             visual_calib_target: None,
             visual_calib_phase: None,
+            visual_calib_last_error: None,
             visual_calib_cancel: Arc::new(AtomicBool::new(false)),
             hold_calib_active: false,
             hold_calib_stop_index: 0,
@@ -518,7 +521,7 @@ impl AssistantApp {
             plan.steps.len()
         };
         self.status_text = format!(
-            "🤖 自動拖曳中（共 {} 步，按 Esc 可立即停止）...",
+            "自動拖曳中（共 {} 步，按 Esc 可立即停止）...",
             planned_n
         );
 
@@ -664,7 +667,7 @@ impl AssistantApp {
                 self.pending_profile_save_at = Some(Instant::now() + Duration::from_millis(150));
             }
             self.manual_training_hint = None;
-            self.status_text = format!("🎉 {summary}");
+            self.status_text = summary;
         } else {
             self.status_text = "尚無有效訓練樣本".to_string();
         }
@@ -686,7 +689,8 @@ impl AssistantApp {
         self.visual_calib_total = 2;
         self.visual_calib_target = None;
         self.visual_calib_phase = Some("正在啟動視覺閉迴路校正...".to_string());
-        self.status_text = "🤖 視覺自動校正中（共 2 塊不同象限，按 Esc 可取消）...".to_string();
+        self.visual_calib_last_error = None;
+        self.status_text = "視覺自動校正中（共 2 塊不同象限，按 Esc 可取消）...".to_string();
 
         let capturer = ScreenCapturer::new();
         let (board_region, tray_region) = capturer.resolve_regions(&profile_clone);
@@ -854,15 +858,15 @@ impl AssistantApp {
                         self.hold_calib_progress = 0.0;
                         self.hold_calib_message = None;
                         self.live_track = None;
-                        self.status_text = "⛔ 已透過 Esc 取消按住不放校正".to_string();
+                        self.status_text = "已透過 Esc 取消按住不放校正".to_string();
                     } else if self.visual_calib_active {
                         self.visual_calib_active = false;
                         self.visual_calib_target = None;
                         self.visual_calib_phase = None;
-                        self.status_text = "⛔ 已透過 Esc 取消視覺自動校正".to_string();
+                        self.status_text = "已透過 Esc 取消視覺自動校正".to_string();
                     } else if self.auto_play_enabled {
                         self.auto_play_enabled = false;
-                        self.status_text = "⛔ 已透過 Esc 緊急停止自動拖曳".to_string();
+                        self.status_text = "已透過 Esc 緊急停止自動拖曳".to_string();
                     }
                 }
             }
@@ -894,7 +898,7 @@ impl AssistantApp {
                     {
                         self.pending_first_time_auto_calib = false;
                         self.status_text =
-                            "🤖 首次使用已自動開啟「視覺自動校正」…".to_string();
+                            "首次使用已自動開啟「視覺自動校正」…".to_string();
                         self.start_visual_calibration(ctx);
                     } else if self.manual_training_active && self.manual_training_target.is_none() {
                         self.arm_next_manual_training_step(ctx);
@@ -912,7 +916,7 @@ impl AssistantApp {
                         ManualTrainEvent::SampleRecorded(sample) => {
                             if self.manual_training_active {
                                 self.manual_training_hint = Some(format!(
-                                    "✅ 已記錄第 {} 次：offset_y={:+.2} 格, hold={}ms, drag={}ms",
+                                    "已記錄第 {} 次：offset_y={:+.2} 格, hold={}ms, drag={}ms",
                                     self.manual_training_samples.len() + 1,
                                     sample.offset_cells_y,
                                     sample.hold_ms,
@@ -936,8 +940,8 @@ impl AssistantApp {
                         }
                         ManualTrainEvent::RetryNeeded(msg) => {
                             if self.manual_training_active {
-                                self.manual_training_hint = Some(format!("⚠️ {msg}"));
-                                self.status_text = format!("⚠️ {msg}");
+                                self.manual_training_hint = Some(msg.clone());
+                                self.status_text = msg;
                                 self.arm_next_manual_training_step(ctx);
                             }
                         }
@@ -966,7 +970,7 @@ impl AssistantApp {
                     } => {
                         if self.visual_calib_active {
                             self.visual_calib_phase = Some(message.clone());
-                            self.status_text = format!("🤖 校正 {index}/{total}：{message}");
+                            self.status_text = format!("校正 {index}/{total}：{message}");
                         }
                     }
                     VisualCalibEvent::TrackUpdate(ov) => {
@@ -981,7 +985,7 @@ impl AssistantApp {
                             self.visual_calib_completed = completed;
                             self.visual_calib_total = total;
                             self.visual_calib_phase = Some(detail.clone());
-                            self.status_text = format!("✅ {detail}");
+                            self.status_text = detail;
                         }
                     }
                     VisualCalibEvent::Completed {
@@ -1002,22 +1006,29 @@ impl AssistantApp {
                             self.pending_profile_save_at =
                                 Some(Instant::now() + Duration::from_millis(120));
                         }
-                        self.status_text = format!("🎉 視覺自動校正完成！{summary}");
+                        self.visual_calib_last_error = None;
+                        self.status_text = format!("視覺自動校正完成！{summary}");
                         self.calib_feedback_banner = Some(
-                            "自動校準完成！若認為效果不好，可至「設定」改用其他校準方式。"
-                                .to_string(),
+                            "自動校準完成！效果不佳可至「設定」改用其他方式。".to_string(),
                         );
                         self.trigger_manual_capture(ctx);
                     }
                     VisualCalibEvent::Failed { reason } => {
+                        let was_cancelled = reason.contains("取消");
                         self.visual_calib_active = false;
                         self.visual_calib_target = None;
                         self.visual_calib_phase = None;
                         self.live_track = None;
-                        self.status_text = format!("⚠️ 視覺自動校正未完成：{reason}");
-                        self.calib_feedback_banner = Some(
-                            "自動校準未完成，可至「設定」嘗試其他校準方式。".to_string(),
-                        );
+                        if was_cancelled {
+                            self.visual_calib_last_error = None;
+                            self.status_text = format!("已取消視覺自動校正：{reason}");
+                        } else {
+                            self.visual_calib_last_error = Some(reason.clone());
+                            self.status_text = format!("視覺自動校正未完成：{reason}");
+                            self.calib_feedback_banner = Some(format!(
+                                "校準未完成：{reason}"
+                            ));
+                        }
                     }
                 },
                 UiMessage::HoldCalibEvent(ev) => match ev {
@@ -1070,7 +1081,7 @@ impl AssistantApp {
                             self.pending_profile_save_at =
                                 Some(Instant::now() + Duration::from_millis(120));
                         }
-                        self.status_text = format!("🎉 {summary}");
+                        self.status_text = summary;
                         self.trigger_manual_capture(ctx);
                     }
                     HoldCalibEvent::Failed { reason } => {
@@ -1078,7 +1089,7 @@ impl AssistantApp {
                         self.hold_calib_progress = 0.0;
                         self.hold_calib_message = None;
                         self.live_track = None;
-                        self.status_text = format!("⚠️ 按住不放校正未完成：{reason}");
+                        self.status_text = format!("按住不放校正未完成：{reason}");
                     }
                 },
                 UiMessage::TrackOverlay(ov) => {
@@ -1113,10 +1124,17 @@ impl AssistantApp {
                         self.auto_play_enabled = false;
                         self.status_text = format!("自動拖曳失敗：{err}");
                     } else if completed < total {
-                        self.status_text = format!("已中斷自動拖曳（完成 {completed}/{total} 步）");
+                        let step_reason = self
+                            .drag_sessions
+                            .first()
+                            .and_then(|s| s.steps.iter().rev().find_map(|st| st.failure_reason.as_deref()));
+                        self.status_text = match step_reason {
+                            Some(r) => format!("已中斷自動拖曳（{completed}/{total}）：{r}"),
+                            None => format!("已中斷自動拖曳（完成 {completed}/{total} 步）"),
+                        };
                     } else {
                         self.status_text =
-                            format!("✅ 自動放置完成（{completed}/{total} 步），等待下一輪方塊");
+                            format!("自動放置完成（{completed}/{total} 步），等待下一輪方塊");
                     }
                 }
                 UiMessage::CalibrationDone {
@@ -1423,7 +1441,7 @@ impl eframe::App for AssistantApp {
                         // Row 2: 框選區域 / 立即計算 / 自動追蹤
                         ui.horizontal(|ui| {
                             let cal_btn = egui::Button::new(
-                                egui::RichText::new("📐 框選區域")
+                                egui::RichText::new("框選區域")
                                     .strong()
                                     .color(Color32::WHITE),
                             )
@@ -1437,7 +1455,7 @@ impl eframe::App for AssistantApp {
                             }
 
                             let solve_btn = egui::Button::new(
-                                egui::RichText::new("🔍 計算 (F8)")
+                                egui::RichText::new("計算 (F8)")
                                     .strong()
                                     .color(Color32::WHITE),
                             )
@@ -1451,15 +1469,33 @@ impl eframe::App for AssistantApp {
                             }
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let calib_running = self.visual_calib_active
+                                    || self.hold_calib_active
+                                    || self.manual_training_active;
                                 let prev = self.auto_enabled;
-                                ui.checkbox(
-                                    &mut self.auto_enabled,
-                                    egui::RichText::new("自動追蹤 (F9)")
-                                        .strong()
-                                        .color(Color32::from_rgb(56, 189, 248)),
-                                )
-                                .on_hover_text("畫面穩定後自動重新辨識並計算");
-                                if self.auto_enabled != prev {
+                                let auto_label = if calib_running {
+                                    "自動追蹤（暫停中）"
+                                } else {
+                                    "自動追蹤 (F9)"
+                                };
+                                let auto_color = if calib_running {
+                                    TEXT_MUTED
+                                } else {
+                                    Color32::from_rgb(56, 189, 248)
+                                };
+                                let resp = ui.add_enabled(
+                                    !calib_running,
+                                    egui::Checkbox::new(
+                                        &mut self.auto_enabled,
+                                        egui::RichText::new(auto_label).strong().color(auto_color),
+                                    ),
+                                );
+                                resp.on_hover_text(if calib_running {
+                                    "校準進行中，已暫停背景自動追蹤以免干擾畫面判定"
+                                } else {
+                                    "畫面穩定後自動重新辨識並計算"
+                                });
+                                if !calib_running && self.auto_enabled != prev {
                                     self.sync_shared(true);
                                     self.status_text = if self.auto_enabled {
                                         "自動追蹤已開啟：等待遊戲畫面穩定後自動更新".to_string()
@@ -1477,7 +1513,7 @@ impl eframe::App for AssistantApp {
                         ui.horizontal(|ui| {
                             ui.checkbox(
                                 &mut self.auto_play_enabled,
-                                egui::RichText::new("🤖 自動拖曳")
+                                egui::RichText::new("自動拖曳")
                                     .strong()
                                     .color(Color32::from_rgb(250, 204, 21)),
                             )
@@ -1486,7 +1522,7 @@ impl eframe::App for AssistantApp {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if is_dragging {
                                     let stop_btn = egui::Button::new(
-                                        egui::RichText::new("⛔ 停止 (Esc)")
+                                        egui::RichText::new("停止 (Esc)")
                                             .strong()
                                             .color(Color32::WHITE),
                                     )
@@ -1501,7 +1537,7 @@ impl eframe::App for AssistantApp {
                                     }
                                 } else {
                                     let drag_btn = egui::Button::new(
-                                        egui::RichText::new("▶ 執行本輪")
+                                        egui::RichText::new("執行本輪")
                                             .strong()
                                             .color(Color32::WHITE),
                                     )
@@ -1528,7 +1564,7 @@ impl eframe::App for AssistantApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("📐 請先框選「8×8 棋盤」與「下方三塊」區域")
+                                    egui::RichText::new("請先框選「8×8 棋盤」與「下方三塊」區域")
                                         .size(11.5)
                                         .color(Color32::WHITE),
                                 );
@@ -1562,7 +1598,7 @@ impl eframe::App for AssistantApp {
                             ui.horizontal(|ui| {
                                 let label = if self.visual_calib_active {
                                     format!(
-                                        "🤖 視覺自動校正中 ({}/{})",
+                                        "視覺自動校正中 ({}/{})",
                                         self.visual_calib_completed, self.visual_calib_total
                                     )
                                 } else if self.hold_calib_active {
@@ -1622,7 +1658,7 @@ impl eframe::App for AssistantApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.button(egui::RichText::new("✕").size(10.5)).clicked() {
+                                        if ui.button(egui::RichText::new("×").size(12.0)).clicked() {
                                             self.calib_feedback_banner = None;
                                         }
                                         let open_btn = egui::Button::new(
@@ -1665,10 +1701,10 @@ impl eframe::App for AssistantApp {
                     let combo_tag = if plan.total_lines_cleared > 0 {
                         "🔥 維持 Combo"
                     } else {
-                        "🛡️ 保命佈局"
+                        "保命佈局"
                     };
                     let clear_tag = if plan.is_all_clear {
-                        " ｜ 🌟 全清！"
+                        " ｜ 全清！"
                     } else {
                         ""
                     };
@@ -1685,7 +1721,7 @@ impl eframe::App for AssistantApp {
                     )
                 } else {
                     (
-                        "⚠️ 本回合無可行解（三塊無法全部放入）".to_string(),
+                        "本回合無可行解（三塊無法全部放入）".to_string(),
                         Color32::from_rgb(248, 113, 113),
                     )
                 };
@@ -1759,7 +1795,7 @@ impl eframe::App for AssistantApp {
                 ui.vertical_centered(|ui| {
                     ui.label(
                         egui::RichText::new(
-                            "💡 辨識若有誤差：直接點擊上方棋盤格翻轉，或點擊下方方塊修正即刻重算",
+                            "提示：辨識若有誤差，可直接點擊棋盤格翻轉或點擊下方方塊修正",
                         )
                         .size(11.0)
                         .color(TEXT_MUTED),
@@ -1859,6 +1895,7 @@ impl AssistantApp {
                     total: self.visual_calib_total,
                     current_target: self.visual_calib_target.as_ref(),
                     phase_message: self.visual_calib_phase.as_deref(),
+                    last_error: self.visual_calib_last_error.as_deref(),
                 },
                 training: ManualTrainingView {
                     active: self.manual_training_active,
@@ -1957,7 +1994,7 @@ impl AssistantApp {
                 match export_human_readable_report(&self.drag_sessions, None) {
                     Ok(path) => {
                         let p = path.display().to_string();
-                        self.status_text = format!("✅ 已匯出拖曳 Debug 報告：{p}");
+                        self.status_text = format!("已匯出拖曳 Debug 報告：{p}");
                         self.last_export_path = Some(p);
                     }
                     Err(err) => {
@@ -1969,7 +2006,7 @@ impl AssistantApp {
                 let text = format_human_readable_report(&self.drag_sessions);
                 ctx.copy_text(text);
                 self.status_text =
-                    "📋 已將完整 Debug 報告複製到剪貼簿，可直接貼上！".to_string();
+                    "已將完整 Debug 報告複製到剪貼簿，可直接貼上！".to_string();
             }
             DragDebugAction::RevealExportPath => {
                 if let Some(ref p) = self.last_export_path {
@@ -2003,7 +2040,7 @@ impl AssistantApp {
                     self.pending_profile_save_at =
                         Some(Instant::now() + Duration::from_millis(200));
                 }
-                self.status_text = format!("🧠 已套用訓練建議：{reason}");
+                self.status_text = format!("已套用訓練建議：{reason}");
             }
         }
     }

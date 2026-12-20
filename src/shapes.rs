@@ -254,7 +254,10 @@ pub fn match_mask_to_shape(
     expected_cell_px: Option<f32>,
     crop_bgr: Option<&BgrImage>,
 ) -> (BlockShape, f32) {
-    if binary_mask.is_empty() || binary_mask.count_nonzero() == 0 {
+    let mh = binary_mask.height;
+    let mw = binary_mask.width;
+    let nonzero_count = binary_mask.count_nonzero();
+    if binary_mask.is_empty() || mw < 5 || mh < 5 || nonzero_count < 20 {
         return (
             BlockShape {
                 name: "empty".to_string(),
@@ -266,8 +269,6 @@ pub fn match_mask_to_shape(
         );
     }
 
-    let mh = binary_mask.height;
-    let mw = binary_mask.width;
     let mask_aspect = mw as f32 / (mh as f32).max(1.0);
 
     let mask_f32 = GrayF32Image {
@@ -303,7 +304,7 @@ pub fn match_mask_to_shape(
     let mut candidates: Vec<Cand<'_>> = Vec::with_capacity(shapes.len());
     let mut max_seam_ratio = 0.0f32;
     let total_mask_pixels = (mw * mh).max(1) as f32;
-    let actual_fill_ratio = (binary_mask.count_nonzero() as f32 / total_mask_pixels).clamp(0.0, 1.0);
+    let actual_fill_ratio = (nonzero_count as f32 / total_mask_pixels).clamp(0.0, 1.0);
 
     for (shape, tmpl) in shapes.iter().zip(templates.iter()) {
         let th = tmpl.height;
@@ -314,6 +315,20 @@ pub fn match_mask_to_shape(
         let aspect_ratio = mask_aspect.min(shape_aspect) / mask_aspect.max(shape_aspect);
         if aspect_ratio < 0.55 {
             continue;
+        }
+
+        // 1x1 硬性幾何門檻：排除三角形游標箭頭與過小／過大非方塊前景
+        if shape.name == "1x1" {
+            if actual_fill_ratio < 0.64 || aspect_ratio < 0.72 {
+                continue;
+            }
+            if let Some(px) = expected_cell_px.filter(|&px| px > 4.0) {
+                let mw_f = mw as f32;
+                let mh_f = mh as f32;
+                if mw_f < px * 0.56 || mh_f < px * 0.56 || mw_f > px * 1.55 || mh_f > px * 1.55 {
+                    continue;
+                }
+            }
         }
 
         // 2. 將輸入遮罩縮放到模板尺寸計算 IoU 與逐格佔比一致性
@@ -396,6 +411,18 @@ pub fn match_mask_to_shape(
             size_score,
             seam_ratio,
         });
+    }
+
+    if candidates.is_empty() {
+        return (
+            BlockShape {
+                name: "empty".to_string(),
+                cells: Vec::new(),
+                confidence: 0.0,
+                slot_index: -1,
+            },
+            0.0,
+        );
     }
 
     let use_seams = max_seam_ratio >= 1.85;

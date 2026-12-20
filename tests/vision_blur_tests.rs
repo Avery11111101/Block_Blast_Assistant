@@ -485,3 +485,88 @@ fn test_all_monochrome_and_similar_color_themes() {
         }
     }
 }
+
+/// 在指定座標繪製黑色箭頭滑鼠游標（三角形箭頭 + 細尾，約單格 0.5x~0.9x 尺寸）。
+fn draw_black_cursor_arrow(img: &mut BgrImage, ox: usize, oy: usize, scale_px: usize) {
+    let head_h = (scale_px * 65 / 100).max(8);
+    let tail_h = (scale_px * 25 / 100).max(4);
+    let black = [12u8, 12, 12];
+    let edge = [235u8, 235, 235];
+
+    // 三角形箭頭本體
+    for dy in 0..head_h {
+        let w = (dy * (head_h - 1) / head_h).max(1);
+        for dx in 0..=w {
+            let x = ox + dx;
+            let y = oy + dy;
+            if x < img.width && y < img.height {
+                let col = if dx == 0 || dx == w || dy == 0 { edge } else { black };
+                img.set_pixel(x, y, col);
+            }
+        }
+    }
+    // 細尾
+    let tail_x = ox + (head_h / 3);
+    for dy in 0..tail_h {
+        let y = oy + head_h + dy;
+        let shift = dy / 2;
+        for dx in 0..2 {
+            let x = tail_x + shift + dx;
+            if x < img.width && y < img.height {
+                img.set_pixel(x, y, black);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_empty_slot_with_cursor_not_detected_as_1x1() {
+    let width = 314usize;
+    let height = 122usize;
+    let cell_px = 18usize;
+    let board_cell_px = 39usize;
+    let pink_bg = [180u8, 145, 225];
+
+    let board_img = render_synthetic_board(&[[false; 8]; 8], board_cell_px, [58, 45, 72], [48, 36, 60]);
+
+    // 情境 A：粉紅背景空槽位中央停放黑色箭頭滑鼠游標
+    let mut cursor_only_tray = BgrImage::new(width, height, pink_bg);
+    let slot_w = width / 3;
+    let cursor_ox = slot_w + slot_w / 2 - 5;
+    let cursor_oy = height / 2 - 8;
+    draw_black_cursor_arrow(&mut cursor_only_tray, cursor_ox, cursor_oy, cell_px);
+
+    let cursor_blur = gaussian_blur_3x3_bgr(&cursor_only_tray);
+    let cal_a = auto_calibrate_colors(&board_img, &cursor_blur);
+    let det_a = BlockDetector::default().detect_tray(&cursor_blur, &cal_a, Some(board_cell_px as f32));
+    assert!(
+        det_a.iter().all(|s| s.is_none()),
+        "Empty slot with cursor should not be detected as 1x1, got: {:?}",
+        det_a
+    );
+
+    // 情境 B：Slot 0 為真實粉紅 1x1 方塊、Slot 2 為黑色箭頭游標
+    let mut mixed_tray = BgrImage::new(width, height, pink_bg);
+    let ox_0 = slot_w / 2 - cell_px / 2;
+    let oy_0 = height / 2 - cell_px / 2;
+    draw_beveled_block(
+        &mut mixed_tray,
+        ox_0,
+        oy_0,
+        cell_px,
+        0,
+        [173, 152, 221],
+        [225, 205, 250],
+        [125, 95, 175],
+    );
+    draw_black_cursor_arrow(&mut mixed_tray, 2 * slot_w + slot_w / 2 - 5, cursor_oy, cell_px);
+
+    let mixed_blur = gaussian_blur_3x3_bgr(&mixed_tray);
+    let cal_b = auto_calibrate_colors(&board_img, &mixed_blur);
+    let det_b = BlockDetector::default().detect_tray(&mixed_blur, &cal_b, Some(board_cell_px as f32));
+
+    let slot0 = det_b[0].as_ref().expect("Real pink 1x1 block in slot 0 should be detected");
+    assert_eq!(slot0.cells, vec![(0, 0)]);
+    assert!(det_b[1].is_none(), "Slot 1 should remain empty");
+    assert!(det_b[2].is_none(), "Slot 2 with cursor should remain empty");
+}

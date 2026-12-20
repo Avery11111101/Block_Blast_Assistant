@@ -32,7 +32,7 @@ pub fn draw_mac_permission_gate(
         .inner_margin(egui::Margin::same(14.0))
         .show(ui, |ui| {
             ui.label(
-                egui::RichText::new("🔐 macOS 權限授權檢查")
+                egui::RichText::new("macOS 權限授權檢查")
                     .size(16.0)
                     .strong()
                     .color(Color32::WHITE),
@@ -53,7 +53,7 @@ pub fn draw_mac_permission_gate(
                 "1. 螢幕錄製（Screen Recording）",
                 "用於擷取遊戲棋盤與下方三塊區域畫面。",
                 status.screen_recording,
-                "🔐 請求螢幕錄製權限",
+                "請求螢幕錄製權限",
                 MacPermissionAction::RequestScreenRecording,
                 MacPermissionAction::OpenScreenRecordingSettings,
             )
@@ -67,7 +67,7 @@ pub fn draw_mac_permission_gate(
                 "2. 輔助使用（Accessibility）",
                 "用於自動拖曳放置方塊與偵測 F8 / F9 / ESC 快捷鍵。",
                 status.accessibility,
-                "🔐 請求輔助使用權限",
+                "請求輔助使用權限",
                 MacPermissionAction::RequestAccessibility,
                 MacPermissionAction::OpenAccessibilitySettings,
             )
@@ -77,7 +77,7 @@ pub fn draw_mac_permission_gate(
 
             ui.horizontal(|ui| {
                 let recheck_btn = egui::Button::new(
-                    egui::RichText::new("🔄 重新檢查權限")
+                    egui::RichText::new("↻ 重新檢查權限")
                         .strong()
                         .color(Color32::WHITE),
                 )
@@ -104,7 +104,7 @@ pub fn draw_mac_permission_gate(
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(
-                    "💡 提示：macOS 初次開啟「螢幕錄製」權限後，可能需要關閉並重新啟動本 App 才會生效。",
+                    "提示：macOS 初次開啟「螢幕錄製」權限後，可能需要關閉並重新啟動本 App 才會生效。",
                 )
                 .size(11.0)
                 .color(TEXT_MUTED),
@@ -135,14 +135,14 @@ fn draw_permission_card(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if granted {
                         ui.label(
-                            egui::RichText::new("✅ 已授權")
+                            egui::RichText::new("已授權")
                                 .size(12.0)
                                 .strong()
                                 .color(Color32::from_rgb(74, 222, 128)),
                         );
                     } else {
                         ui.label(
-                            egui::RichText::new("⚠️ 尚未授權")
+                            egui::RichText::new("尚未授權")
                                 .size(12.0)
                                 .strong()
                                 .color(Color32::from_rgb(251, 191, 36)),
@@ -168,7 +168,7 @@ fn draw_permission_card(
                         action = request_action;
                     }
 
-                    if ui.button("⚙️ 開啟系統設定").clicked() {
+                    if ui.button("開啟系統設定").clicked() {
                         action = settings_action;
                     }
                 });

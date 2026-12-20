@@ -183,7 +183,7 @@ pub fn show_mac_overlay_viewport(
             .show(ov_ctx, |ui| {
                 // 頂部操作與提示列
                 let prompt = if let Some(ref err) = overlay.capture_error {
-                    format!("⚠️ 無法擷取螢幕截圖：{err}")
+                    format!("無法擷取螢幕截圖：{err}")
                 } else if overlay.step == 0 {
                     "步驟 1/2：請在下方等比縮放畫面中拖曳框選「8×8 棋盤」範圍".to_string()
                 } else {
@@ -193,11 +193,11 @@ pub fn show_mac_overlay_viewport(
                 ui.horizontal(|ui| {
                     ui.colored_label(Color32::from_rgb(56, 189, 248), &prompt);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✖ 取消 (Esc)").clicked() {
+                        if ui.button("× 取消 (Esc)").clicked() {
                             finish_with = Some((None, None, overlay.restore_auto));
                             ov_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        if overlay.step == 1 && ui.button("↩ 重選棋盤").clicked() {
+                        if overlay.step == 1 && ui.button("← 重選棋盤").clicked() {
                             overlay.step = 0;
                             overlay.board_region = None;
                             overlay.drag_start = None;
