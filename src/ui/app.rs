@@ -58,6 +58,7 @@ const FULLSCREEN_LABEL: &str = "（全螢幕固定座標）";
 
 const BG_ROOT: Color32 = Color32::from_rgb(11, 17, 32);
 const BG_PANEL: Color32 = Color32::from_rgb(30, 41, 59);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(226, 232, 240);
 const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 
 #[derive(Debug, Clone)]
@@ -202,7 +203,9 @@ impl AssistantApp {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG_ROOT;
         visuals.window_fill = BG_PANEL;
-        cc.egui_ctx.set_visuals(visuals);
+        // 強制鎖定深色主題，避免 macOS/系統淺色模式下覆寫預設文字與控制項配色
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        cc.egui_ctx.set_visuals_of(egui::Theme::Dark, visuals);
 
         let profile = load_profile(None);
         let pending_first_time_auto_calib = profile.is_none();
@@ -1394,7 +1397,12 @@ impl eframe::App for AssistantApp {
                                 }
 
                                 if ui
-                                    .checkbox(&mut self.topmost, "置頂")
+                                    .checkbox(
+                                        &mut self.topmost,
+                                        egui::RichText::new("置頂")
+                                            .size(12.0)
+                                            .color(TEXT_PRIMARY),
+                                    )
                                     .on_hover_text("將輔助視窗保持在最上層")
                                     .changed()
                                 {
