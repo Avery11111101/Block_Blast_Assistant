@@ -51,6 +51,14 @@ fn default_tray_cell_scale() -> f32 {
     0.48
 }
 
+fn default_empty_board_texture() -> f32 {
+    2.5
+}
+
+fn default_board_texture_threshold() -> f32 {
+    9.5
+}
+
 fn default_detect_hz() -> f32 {
     5.0
 }
@@ -112,6 +120,12 @@ pub struct ColorCalibration {
     /// 下方預覽方塊單格相對於棋盤單格的縮放比例。
     #[serde(default = "default_tray_cell_scale")]
     pub tray_cell_scale: f32,
+    /// 空格內部紋理基準值（std + 0.5 * laplacian），供同色系低色差方塊辨識。
+    #[serde(default = "default_empty_board_texture")]
+    pub empty_board_texture: f32,
+    /// 棋盤格子立體紋理／倒角判定門檻（超過此值可視為有方塊）。
+    #[serde(default = "default_board_texture_threshold")]
+    pub board_texture_threshold: f32,
 }
 
 impl Default for ColorCalibration {
@@ -122,6 +136,8 @@ impl Default for ColorCalibration {
             board_delta_threshold: default_board_delta_threshold(),
             tray_delta_threshold: default_tray_delta_threshold(),
             tray_cell_scale: default_tray_cell_scale(),
+            empty_board_texture: default_empty_board_texture(),
+            board_texture_threshold: default_board_texture_threshold(),
         }
     }
 }

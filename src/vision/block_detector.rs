@@ -154,12 +154,17 @@ impl BlockDetector {
         let slot_area = (sh * sw).max(1);
 
         let mut raw_mask = MaskImage::zeros(sw, sh);
+        let soft_color_thr = color_threshold * 0.65;
+        let soft_edge_thr = edge_threshold * 0.55;
         for (dst, (&d, &e)) in raw_mask
             .data
             .iter_mut()
             .zip(slot_dist.data.iter().zip(slot_edge.data.iter()))
         {
-            if d >= color_threshold || e >= edge_threshold {
+            if d >= color_threshold
+                || e >= edge_threshold
+                || (d >= soft_color_thr && e >= soft_edge_thr)
+            {
                 *dst = 255;
             }
         }

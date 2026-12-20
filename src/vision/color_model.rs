@@ -65,14 +65,14 @@ fn extract_board_cell_features(board_bgr: &BgrImage) -> ([[f32; 3]; 64], [f32; 6
     for r in 0..8 {
         let cy0 = (((r as f32 + 0.275) * bh as f32 / 8.0) as usize).min(bh - 1);
         let cy1 = ((((r as f32 + 0.725) * bh as f32 / 8.0) as usize).max(cy0 + 1)).min(bh);
-        let ty0 = (((r as f32 + 0.12) * bh as f32 / 8.0) as usize).min(bh - 1);
-        let ty1 = ((((r as f32 + 0.88) * bh as f32 / 8.0) as usize).max(ty0 + 1)).min(bh);
+        let ty0 = (((r as f32 + 0.06) * bh as f32 / 8.0) as usize).min(bh - 1);
+        let ty1 = ((((r as f32 + 0.94) * bh as f32 / 8.0) as usize).max(ty0 + 1)).min(bh);
 
         for c in 0..8 {
             let cx0 = (((c as f32 + 0.275) * bw as f32 / 8.0) as usize).min(bw - 1);
             let cx1 = ((((c as f32 + 0.725) * bw as f32 / 8.0) as usize).max(cx0 + 1)).min(bw);
-            let tx0 = (((c as f32 + 0.12) * bw as f32 / 8.0) as usize).min(bw - 1);
-            let tx1 = ((((c as f32 + 0.88) * bw as f32 / 8.0) as usize).max(tx0 + 1)).min(bw);
+            let tx0 = (((c as f32 + 0.06) * bw as f32 / 8.0) as usize).min(bw - 1);
+            let tx1 = ((((c as f32 + 0.94) * bw as f32 / 8.0) as usize).max(tx0 + 1)).min(bw);
 
             patch_buf.clear();
             for y in cy0..cy1 {
@@ -150,7 +150,7 @@ fn discover_empty_board_cluster(
     chromas: &[f32; 64],
     textures: &[f32; 64],
     radius: f32,
-) -> ([f32; 3], f32) {
+) -> ([f32; 3], f32, f32, f32) {
     let mut dist_mat = [[0.0f32; 64]; 64];
     for i in 0..64 {
         for j in (i + 1)..64 {
@@ -175,7 +175,9 @@ fn discover_empty_board_cluster(
         let mut members: Vec<usize> = Vec::new();
         let mut mask = 0u64;
         for j in 0..64 {
-            if dist_mat[i][j] <= radius {
+            // 同時要求色差與紋理相近，避免同色系（甚至 ΔE=0）的立體方塊混入平滑空格群
+            let tex_diff = (textures[i] - textures[j]).abs();
+            if dist_mat[i][j] <= radius && tex_diff <= 6.5 {
                 members.push(j);
                 mask |= 1u64 << j;
             }
@@ -204,18 +206,21 @@ fn discover_empty_board_cluster(
 
         let mut m_chromas: Vec<f32> = members.iter().map(|&idx| chromas[idx]).collect();
         let mut m_textures: Vec<f32> = members.iter().map(|&idx| textures[idx]).collect();
+        let tex_med = median_f32(&mut m_textures);
 
         candidates.push(ClusterCand {
             count: members.len(),
             med_lab,
             spread,
             chroma: median_f32(&mut m_chromas),
-            texture: median_f32(&mut m_textures),
+            texture: tex_med,
         });
     }
 
     if candidates.is_empty() {
-        return (median_lab(labs), 20.0);
+        let mut all_tex = textures.to_vec();
+        let med_tex = median_f32(&mut all_tex);
+        return (median_lab(labs), 20.0, med_tex, (med_tex * 2.2 + 4.5).clamp(7.5, 18.0));
     }
 
     let min_chroma = candidates
@@ -255,7 +260,8 @@ fn discover_empty_board_cluster(
     }
 
     let board_threshold = (best_cand.spread * 2.2 + 7.5).clamp(16.0, 30.0);
-    (best_cand.med_lab, board_threshold)
+    let board_tex_threshold = (best_cand.texture * 2.2 + 4.5).clamp(7.5, 18.0);
+    (best_cand.med_lab, board_threshold, best_cand.texture, board_tex_threshold)
 }
 
 /// 從當前棋盤與下方槽位影像無先驗自動估算空格色與背景色（免手動取色、跨主題適用）。
@@ -281,42 +287,53 @@ pub fn adaptive_calibrate_colors(
     if let Some(prev) = prev_colors {
         let tray_shift = lab_distance_scalar(tray_bg_lab, prev.tray_bg_lab);
         if tray_shift <= 16.0 {
-            let matched: Vec<[f32; 3]> = labs
-                .iter()
-                .copied()
-                .filter(|&p| lab_distance_scalar(p, prev.empty_board_lab) <= 16.0)
+            // 同主題微調時一併以紋理門檻過濾，避免同色系立體方塊混入空格基準
+            let matched_indices: Vec<usize> = (0..64)
+                .filter(|&i| {
+                    lab_distance_scalar(labs[i], prev.empty_board_lab) <= 16.0
+                        && textures[i] <= prev.board_texture_threshold
+                })
                 .collect();
 
-            if matched.len() >= 3 {
-                let med_lab = median_lab(&matched);
-                let mut m_dists: Vec<f32> = matched
+            if matched_indices.len() >= 3 {
+                let matched_labs: Vec<[f32; 3]> = matched_indices.iter().map(|&i| labs[i]).collect();
+                let mut matched_tex: Vec<f32> =
+                    matched_indices.iter().map(|&i| textures[i]).collect();
+                let med_lab = median_lab(&matched_labs);
+                let mut m_dists: Vec<f32> = matched_labs
                     .iter()
                     .map(|&p| lab_distance_scalar(p, med_lab))
                     .collect();
                 let board_noise = percentile_f32(&mut m_dists, 90.0);
                 let board_threshold = (board_noise * 2.2 + 7.5).clamp(16.0, 30.0);
+                let empty_tex = median_f32(&mut matched_tex);
+                let board_tex_threshold = (empty_tex * 2.2 + 4.5).clamp(7.5, 18.0);
                 return ColorCalibration {
                     empty_board_lab: med_lab,
                     tray_bg_lab,
                     board_delta_threshold: board_threshold,
                     tray_delta_threshold: tray_threshold,
                     tray_cell_scale,
+                    empty_board_texture: empty_tex,
+                    board_texture_threshold: board_tex_threshold,
                 };
             }
 
-            if tray_shift <= 10.0 && !matched.is_empty() {
+            if tray_shift <= 10.0 && !matched_indices.is_empty() {
                 return ColorCalibration {
                     empty_board_lab: prev.empty_board_lab,
                     tray_bg_lab,
                     board_delta_threshold: prev.board_delta_threshold,
                     tray_delta_threshold: tray_threshold,
                     tray_cell_scale,
+                    empty_board_texture: prev.empty_board_texture,
+                    board_texture_threshold: prev.board_texture_threshold,
                 };
             }
         }
     }
 
-    let (empty_board_lab, board_threshold) =
+    let (empty_board_lab, board_threshold, empty_board_texture, board_texture_threshold) =
         discover_empty_board_cluster(&labs, &chromas, &textures, 14.5);
     ColorCalibration {
         empty_board_lab,
@@ -324,5 +341,7 @@ pub fn adaptive_calibrate_colors(
         board_delta_threshold: board_threshold,
         tray_delta_threshold: tray_threshold,
         tray_cell_scale,
+        empty_board_texture,
+        board_texture_threshold,
     }
 }

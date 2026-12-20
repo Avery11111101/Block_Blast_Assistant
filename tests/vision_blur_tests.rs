@@ -345,3 +345,143 @@ fn test_same_color_low_contrast_plaid_tray() {
         );
     }
 }
+
+/// 輔助函式：繪製立體同色系方塊（含亮面高光與暗面陰影）。
+fn draw_beveled_block(
+    img: &mut BgrImage,
+    x0: usize,
+    y0: usize,
+    cell_px: usize,
+    inset: usize,
+    base: [u8; 3],
+    hi: [u8; 3],
+    sh: [u8; 3],
+) {
+    let x1 = x0 + cell_px - inset;
+    let y1 = y0 + cell_px - inset;
+    let lx0 = x0 + inset;
+    let ly0 = y0 + inset;
+    draw_rect_filled(img, lx0, ly0, x1, y1, base);
+    // 左上高光邊（2px）
+    for t in 0..2 {
+        for x in (lx0 + t)..x1.saturating_sub(t) {
+            img.set_pixel(x, ly0 + t, hi);
+        }
+        for y in (ly0 + t)..y1.saturating_sub(t) {
+            img.set_pixel(lx0 + t, y, hi);
+        }
+    }
+    // 右下陰影邊（2px）
+    for t in 0..2 {
+        for x in (lx0 + t)..x1.saturating_sub(t) {
+            img.set_pixel(x, y1 - 1 - t, sh);
+        }
+        for y in (ly0 + t)..y1.saturating_sub(t) {
+            img.set_pixel(x1 - 1 - t, y, sh);
+        }
+    }
+}
+
+fn clamp_bgr(bgr: [u8; 3], delta: i32) -> [u8; 3] {
+    [
+        (bgr[0] as i32 + delta).clamp(0, 255) as u8,
+        (bgr[1] as i32 + delta).clamp(0, 255) as u8,
+        (bgr[2] as i32 + delta).clamp(0, 255) as u8,
+    ]
+}
+
+#[test]
+fn test_all_monochrome_and_similar_color_themes() {
+    // 涵蓋所有可能出現的單色／同色系相近色主題（BGR），以及極端 ΔE=0 同色立體方塊
+    let themes: [(&str, [u8; 3], [u8; 3], [u8; 3], [u8; 3]); 13] = [
+        ("pink_on_pink", [122, 108, 144], [128, 114, 152], [173, 152, 221], [171, 134, 224]),
+        ("brown_on_wood", [58, 86, 116], [64, 94, 126], [85, 136, 184], [80, 128, 178]),
+        ("blue_on_navy", [96, 52, 36], [108, 60, 40], [148, 84, 58], [142, 78, 52]),
+        ("green_on_sage", [88, 114, 86], [94, 124, 92], [122, 166, 118], [116, 158, 112]),
+        ("purple_on_plum", [112, 72, 98], [122, 80, 108], [166, 114, 148], [160, 108, 142]),
+        ("red_on_maroon", [52, 48, 112], [58, 54, 124], [84, 78, 176], [78, 72, 168]),
+        ("orange_on_terracotta", [62, 96, 142], [68, 104, 152], [92, 144, 212], [86, 138, 204]),
+        ("yellow_on_gold", [78, 148, 168], [84, 158, 178], [108, 204, 232], [102, 196, 224]),
+        ("cyan_on_teal", [118, 112, 56], [128, 122, 62], [168, 162, 92], [162, 156, 86]),
+        ("gray_on_charcoal", [76, 76, 76], [86, 86, 86], [118, 118, 118], [110, 110, 110]),
+        ("black_on_dark", [26, 26, 30], [34, 34, 38], [46, 46, 52], [40, 40, 46]),
+        ("white_on_cream", [214, 220, 226], [206, 212, 218], [234, 238, 242], [226, 230, 234]),
+        ("exact_same_color_zero_de", [122, 108, 144], [122, 108, 144], [173, 152, 221], [173, 152, 221]),
+    ];
+
+    let mut expected_grid = [[false; 8]; 8];
+    for &(r, c) in &[(4, 6), (5, 2), (5, 5), (5, 6), (5, 7), (6, 2), (6, 4), (6, 5), (6, 6), (6, 7), (7, 0), (7, 1), (7, 2), (7, 5), (7, 6), (7, 7)] {
+        expected_grid[r][c] = true;
+    }
+
+    let expected_tray = [
+        find_shape_by_name("1x3_1"),
+        find_shape_by_name("2x2"),
+        find_shape_by_name("L4_0"),
+    ];
+
+    let cell_px = 36usize;
+    let tray_cell_px = 18usize;
+
+    for (name, empty_bgr, block_bgr, tray_bg, tray_block) in themes {
+        let mut board_img = BgrImage::new(cell_px * 8, cell_px * 8, empty_bgr);
+        let line_bgr = clamp_bgr(empty_bgr, -12);
+        let hi_b = clamp_bgr(block_bgr, 56);
+        let sh_b = clamp_bgr(block_bgr, -56);
+
+        for r in 0..8 {
+            for c in 0..8 {
+                let x0 = c * cell_px;
+                let y0 = r * cell_px;
+                draw_rect_border(&mut board_img, x0, y0, x0 + cell_px, y0 + cell_px, line_bgr);
+                if expected_grid[r][c] {
+                    draw_beveled_block(&mut board_img, x0, y0, cell_px, 2, block_bgr, hi_b, sh_b);
+                }
+            }
+        }
+
+        let mut tray_img = BgrImage::new(312, 120, tray_bg);
+        let hi_t = clamp_bgr(tray_block, 52);
+        let sh_t = clamp_bgr(tray_block, -58);
+        for (slot_idx, shape_opt) in expected_tray.iter().enumerate() {
+            let shape = shape_opt.as_ref().unwrap();
+            let slot_w = 312 / 3;
+            let ox = slot_idx * slot_w + slot_w / 2 - (shape.width() * tray_cell_px) / 2;
+            let oy = 60 - (shape.height() * tray_cell_px) / 2;
+            for &(r, c) in &shape.cells {
+                draw_beveled_block(
+                    &mut tray_img,
+                    ox + c as usize * tray_cell_px,
+                    oy + r as usize * tray_cell_px,
+                    tray_cell_px,
+                    0,
+                    tray_block,
+                    hi_t,
+                    sh_t,
+                );
+            }
+        }
+
+        let board_blur = gaussian_blur_3x3_bgr(&board_img);
+        let tray_blur = gaussian_blur_3x3_bgr(&tray_img);
+        let colors = auto_calibrate_colors(&board_blur, &tray_blur);
+        let board_det = BoardDetector::default().detect(&board_blur, &colors);
+        let tray_det = BlockDetector::default().detect_tray(&tray_blur, &colors, Some(cell_px as f32));
+
+        assert_eq!(
+            board_det.grid, expected_grid,
+            "Theme {name}: board mismatch for similar colors"
+        );
+        for idx in 0..3 {
+            let exp = expected_tray[idx].as_ref().unwrap();
+            let got = tray_det[idx]
+                .as_ref()
+                .unwrap_or_else(|| panic!("Theme {name}: tray slot {idx} missed"));
+            assert_eq!(
+                got.cells, exp.cells,
+                "Theme {name}: tray slot {idx} expected {}, got {}",
+                exp.name, got.name
+            );
+        }
+    }
+}

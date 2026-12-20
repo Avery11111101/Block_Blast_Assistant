@@ -59,14 +59,14 @@ function extractBoardCellFeatures(boardRgb) {
   for (let r = 0; r < 8; r++) {
     const cy0 = Math.min(bh - 1, Math.floor(((r + 0.275) * bh) / 8.0));
     const cy1 = Math.min(bh, Math.max(cy0 + 1, Math.floor(((r + 0.725) * bh) / 8.0)));
-    const ty0 = Math.min(bh - 1, Math.floor(((r + 0.12) * bh) / 8.0));
-    const ty1 = Math.min(bh, Math.max(ty0 + 1, Math.floor(((r + 0.88) * bh) / 8.0)));
+    const ty0 = Math.min(bh - 1, Math.floor(((r + 0.06) * bh) / 8.0));
+    const ty1 = Math.min(bh, Math.max(ty0 + 1, Math.floor(((r + 0.94) * bh) / 8.0)));
 
     for (let c = 0; c < 8; c++) {
       const cx0 = Math.min(bw - 1, Math.floor(((c + 0.275) * bw) / 8.0));
       const cx1 = Math.min(bw, Math.max(cx0 + 1, Math.floor(((c + 0.725) * bw) / 8.0)));
-      const tx0 = Math.min(bw - 1, Math.floor(((c + 0.12) * bw) / 8.0));
-      const tx1 = Math.min(bw, Math.max(tx0 + 1, Math.floor(((c + 0.88) * bw) / 8.0)));
+      const tx0 = Math.min(bw - 1, Math.floor(((c + 0.06) * bw) / 8.0));
+      const tx1 = Math.min(bw, Math.max(tx0 + 1, Math.floor(((c + 0.94) * bw) / 8.0)));
 
       const patchBuf = [];
       for (let y = cy0; y < cy1; y++) {
@@ -136,7 +136,9 @@ function discoverEmptyBoardCluster(labs, chromas, textures, radius) {
     const members = [];
     let mask = 0n;
     for (let j = 0; j < 64; j++) {
-      if (distMat[i][j] <= radius) {
+      // 同時要求色差與紋理相近，避免同色系（甚至 ΔE=0）的立體方塊混入平滑空格群
+      const texDiff = Math.abs(textures[i] - textures[j]);
+      if (distMat[i][j] <= radius && texDiff <= 6.5) {
         members.push(j);
         mask |= 1n << BigInt(j);
       }
@@ -164,18 +166,25 @@ function discoverEmptyBoardCluster(labs, chromas, textures, radius) {
 
     const mChromas = members.map((idx) => chromas[idx]);
     const mTextures = members.map((idx) => textures[idx]);
+    const texMed = medianF32(mTextures.slice());
 
     candidates.push({
       count: members.length,
       medLab,
       spread,
       chroma: medianF32(mChromas),
-      texture: medianF32(mTextures),
+      texture: texMed,
     });
   }
 
   if (candidates.length === 0) {
-    return { emptyBoardLab: medianLab(labs), boardThreshold: 20.0 };
+    const medTex = medianF32(Array.from(textures));
+    return {
+      emptyBoardLab: medianLab(labs),
+      boardThreshold: 20.0,
+      emptyBoardTexture: medTex,
+      boardTextureThreshold: Math.min(18.0, Math.max(7.5, medTex * 2.2 + 4.5)),
+    };
   }
 
   let minChroma = Infinity;
@@ -207,25 +216,29 @@ function discoverEmptyBoardCluster(labs, chromas, textures, radius) {
     }
   }
 
-  const boardThreshold = Math.min(38.0, Math.max(18.0, bestCand.spread * 2.4 + 8.0));
-  return { emptyBoardLab: bestCand.medLab, boardThreshold };
+  const boardThreshold = Math.min(30.0, Math.max(16.0, bestCand.spread * 2.2 + 7.5));
+  const boardTextureThreshold = Math.min(18.0, Math.max(7.5, bestCand.texture * 2.2 + 4.5));
+  return {
+    emptyBoardLab: bestCand.medLab,
+    boardThreshold,
+    emptyBoardTexture: bestCand.texture,
+    boardTextureThreshold,
+  };
 }
 
 /** 從當前棋盤與下方槽位影像無先驗自動估算空格色與背景色（跨主題適用）。 */
 export function autoCalibrateColors(boardRgb, trayRgb, trayCellScale = 0.48) {
   const { trayBgLab, trayThreshold } = estimateTrayBackground(trayRgb);
   const { labs, chromas, textures } = extractBoardCellFeatures(boardRgb);
-  const { emptyBoardLab, boardThreshold } = discoverEmptyBoardCluster(
-    labs,
-    chromas,
-    textures,
-    14.5
-  );
+  const { emptyBoardLab, boardThreshold, emptyBoardTexture, boardTextureThreshold } =
+    discoverEmptyBoardCluster(labs, chromas, textures, 14.5);
   return {
     emptyBoardLab,
     trayBgLab,
     boardDeltaThreshold: boardThreshold,
     trayDeltaThreshold: trayThreshold,
     trayCellScale,
+    emptyBoardTexture,
+    boardTextureThreshold,
   };
 }

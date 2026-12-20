@@ -148,8 +148,12 @@ export class BlockDetector {
     const slotArea = Math.max(1, sh * sw);
 
     const rawMask = new MaskImage(sw, sh);
+    const softColorThr = colorThreshold * 0.65;
+    const softEdgeThr = edgeThreshold * 0.55;
     for (let i = 0; i < rawMask.data.length; i++) {
-      if (slotDist.data[i] >= colorThreshold || slotEdge.data[i] >= edgeThreshold) {
+      const d = slotDist.data[i];
+      const e = slotEdge.data[i];
+      if (d >= colorThreshold || e >= edgeThreshold || (d >= softColorThr && e >= softEdgeThr)) {
         rawMask.data[i] = 255;
       }
     }
